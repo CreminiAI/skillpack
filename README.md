@@ -1,5 +1,10 @@
 # SkillPack — Pack and deploy local AI agents for your team in minutes
 
+> **Agent Chat test package:** this branch publishes `@cremini/skillpack-agent-chat@1.3.20-agent-chat.0`
+> with the `agent-chat` dist-tag. It includes explicit workspace support for Frevana's embedded runtime.
+> The Quick Start examples and generated start scripts below still use the production `@cremini/skillpack` package.
+> To run this test CLI explicitly, use `npx @cremini/skillpack-agent-chat@1.3.20-agent-chat.0 run .`.
+
 Skillpack helps teams turn AI skills into trusted local agents that can run in their own environment and be used directly from **Slack** and **Telegram**. Our vision is to achieve distributed intelligence network, much like cremini mushrooms that grow from a vast, interconnected mycelial network.
 
 ## What is SkillPack

@@ -121,6 +121,7 @@ export type RequestHeadersProvider = (
 export interface PackAgentOptions {
   apiKey: string;
   rootDir: string;
+  workspaceDir?: string;
   provider: string;
   modelId: string;
   baseUrl?: string;
