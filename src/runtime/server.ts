@@ -21,6 +21,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export interface ServerOptions {
   rootDir: string;
+  workspaceDir?: string;
   host?: string;
   port?: number;
   runtimeMode?: "standalone" | "embedded";
@@ -65,6 +66,8 @@ export async function startServer(options: ServerOptions): Promise<void> {
       ? "embedded"
       : "standalone",
   } = options;
+  // Validate when executing, so saved conversations remain readable if a user moves the folder.
+  const workspaceDir = options.workspaceDir ?? process.env.SKILLPACK_WORKSPACE_DIR;
 
   // ---------------------------------------------------------------------------
   // Read runtime configuration: data/config.json first, env vars override
@@ -120,6 +123,7 @@ export async function startServer(options: ServerOptions): Promise<void> {
   const agent = new PackAgent({
     apiKey,
     rootDir,
+    workspaceDir,
     provider,
     modelId,
     baseUrl,

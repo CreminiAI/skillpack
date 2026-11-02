@@ -14,6 +14,7 @@ import {
   type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { ConfigFileAuthBackend, SUPPORTED_PROVIDERS } from "./config.js";
+import { resolveAgentDirectories } from "./workspace.js";
 
 import {
   formatAttachmentsPrompt,
@@ -648,17 +649,15 @@ export class PackAgent implements IPackAgent {
       const sessionManager = SessionManager.continueRecent(rootDir, sessionDir);
       log(`[PackAgent] Session dir: ${sessionDir}`);
 
-      const workspaceDir = path.resolve(
+      const { cwd: workspaceDir, stateDir } = resolveAgentDirectories(
         rootDir,
-        "data",
-        "workspaces",
         channelId,
+        this.options.workspaceDir,
       );
-      fs.mkdirSync(workspaceDir, { recursive: true });
       log(`[PackAgent] Workspace dir: ${workspaceDir}`);
 
       const settingsManager = SettingsManager.create(
-        workspaceDir,
+        stateDir,
         getAgentDir(),
       );
       settingsManager.applyOverrides({
