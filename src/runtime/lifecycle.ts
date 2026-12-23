@@ -10,7 +10,7 @@ import type {
 
 export const SHUTDOWN_EXIT_CODE = 64;
 export const RESTART_EXIT_CODE = 75;
-const STOP_TIMEOUT_MS = 3_000;
+const STOP_TIMEOUT_MS = 4_500;
 
 type StopReason = "restart" | "shutdown";
 type ExitFn = (code: number) => never | void;
@@ -22,6 +22,8 @@ export class Lifecycle implements LifecycleHandler, LifecycleInfo {
   private readonly exitFn: ExitFn;
 
   private adapters: PlatformAdapter[] = [];
+  private shutdownRuntime?: () => Promise<void>;
+  private deregister?: () => void;
   private stopReason: StopReason | null = null;
 
   constructor(server: Server, exitFn: ExitFn = (code) => process.exit(code)) {
@@ -32,6 +34,11 @@ export class Lifecycle implements LifecycleHandler, LifecycleInfo {
 
   registerAdapters(adapters: PlatformAdapter[]): void {
     this.adapters = adapters;
+  }
+
+  registerRuntime(shutdown: () => Promise<void>, deregister: () => void): void {
+    this.shutdownRuntime = shutdown;
+    this.deregister = deregister;
   }
 
 
@@ -70,11 +77,12 @@ export class Lifecycle implements LifecycleHandler, LifecycleInfo {
   }
 
   private async gracefulStopAndExit(reason: StopReason): Promise<void> {
+    let timeout: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
         this.gracefulStop(),
         new Promise<void>((resolve) => {
-          setTimeout(() => {
+          timeout = setTimeout(() => {
             console.warn("[Lifecycle] Graceful stop timed out, forcing exit.");
             resolve();
           }, STOP_TIMEOUT_MS);
@@ -82,6 +90,13 @@ export class Lifecycle implements LifecycleHandler, LifecycleInfo {
       ]);
     } catch (err) {
       console.error("[Lifecycle] Error during graceful stop:", err);
+    } finally {
+      clearTimeout(timeout);
+      try {
+        this.deregister?.();
+      } catch (error) {
+        console.warn("[Lifecycle] Could not deregister SkillPack:", error);
+      }
     }
 
     const exitCode =
@@ -98,6 +113,7 @@ export class Lifecycle implements LifecycleHandler, LifecycleInfo {
       }
     }
 
+    await this.shutdownRuntime?.();
     if (!this.server.listening) {
       return;
     }

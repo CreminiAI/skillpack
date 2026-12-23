@@ -441,8 +441,21 @@ function handleAgentEvent(event) {
       break;
 
     case "agent_end":
-    case "message_end":
       hideLoadingIndicator();
+      break;
+
+    case "message_end":
+      if (event.role === "assistant") {
+        for (const block of currentAssistantMsg.querySelectorAll("[data-streaming-attempt]")) {
+          delete block.dataset.streamingAttempt;
+        }
+      }
+      hideLoadingIndicator();
+      break;
+
+    case "stream_reset":
+      for (const block of currentAssistantMsg.querySelectorAll("[data-streaming-attempt]")) block.remove();
+      showLoadingIndicator();
       break;
 
     case "thinking_delta":
@@ -678,10 +691,11 @@ function getOrCreateThinkingBlock() {
   );
   let lastChild = children[children.length - 1];
 
-  if (!lastChild || !lastChild.classList.contains("thinking-card")) {
+  if (!lastChild?.classList.contains("thinking-card") || lastChild.dataset.streamingAttempt === undefined) {
     lastChild = document.createElement("div");
     lastChild.className = "tool-card thinking-card collapsed";
     lastChild.dataset.mdContent = "";
+    lastChild.dataset.streamingAttempt = "";
 
     lastChild.innerHTML = `
       <div class="tool-header thinking-header">
@@ -714,10 +728,11 @@ function getOrCreateTextBlock() {
   );
   let lastChild = children[children.length - 1];
 
-  if (!lastChild || !lastChild.classList.contains("text-block")) {
+  if (!lastChild?.classList.contains("text-block") || lastChild.dataset.streamingAttempt === undefined) {
     lastChild = document.createElement("div");
     lastChild.className = "content text-block markdown-body";
     lastChild.dataset.mdContent = "";
+    lastChild.dataset.streamingAttempt = "";
 
     const indicator = currentAssistantMsg.querySelector(".loading-indicator");
     if (indicator) {

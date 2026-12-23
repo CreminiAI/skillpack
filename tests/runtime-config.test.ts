@@ -10,15 +10,16 @@ import {
   SKILLPACK_RUNTIME_ENV,
 } from "../src/runtime/config.js";
 import { getRuntimeConfigSignature } from "../src/runtime/adapters/web.js";
+import { PiRuntimeManager } from "../src/runtime/pi/pi-runtime-manager.js";
 
 function createTempRootDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "skillpack-config-"));
 }
 
-function withEnv<T>(
+async function withEnv<T>(
   overrides: Record<string, string | undefined>,
-  fn: () => T,
-): T {
+  fn: () => T | Promise<T>,
+): Promise<T> {
   const previous = new Map<string, string | undefined>();
   for (const [key, value] of Object.entries(overrides)) {
     previous.set(key, process.env[key]);
@@ -30,7 +31,7 @@ function withEnv<T>(
   }
 
   try {
-    return fn();
+    return await fn();
   } finally {
     for (const [key, value] of previous.entries()) {
       if (value === undefined) {
@@ -42,18 +43,18 @@ function withEnv<T>(
   }
 }
 
-test("config manager can clear feishu adapter settings with null", () => {
+test("config manager can clear feishu adapter settings with null", async () => {
   const rootDir = createTempRootDir();
 
   configManager.load(rootDir);
-  configManager.save(rootDir, {
+  await configManager.save(rootDir, {
     adapters: {
       telegram: { token: "tg-token" },
       feishu: { appId: "cli_test", appSecret: "secret_test" },
     },
   });
 
-  configManager.save(rootDir, {
+  await configManager.save(rootDir, {
     adapters: {
       feishu: null,
     },
@@ -114,7 +115,7 @@ test("runtime config signature changes when feishu domain changes", () => {
   assert.notEqual(before, after);
 });
 
-test("skillpack runtime env overrides file config for pack agent options", () => {
+test("skillpack runtime env overrides file config for pack agent options", async () => {
   const rootDir = createTempRootDir();
   const configPath = path.join(rootDir, "data", "config.json");
   fs.mkdirSync(path.dirname(configPath), { recursive: true });
@@ -131,7 +132,7 @@ test("skillpack runtime env overrides file config for pack agent options", () =>
     "utf-8",
   );
 
-  const loaded = withEnv(
+  const loaded = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.apiKey]: "frevana-token",
       [SKILLPACK_RUNTIME_ENV.provider]: "openai",
@@ -154,25 +155,25 @@ test("skillpack runtime env overrides file config for pack agent options", () =>
   assert.equal(loaded.reasoning, true);
 });
 
-test("SKILLPACK_MODEL_ID overrides file model config only when explicitly set", () => {
+test("SKILLPACK_MODEL_ID overrides file model config only when explicitly set", async () => {
   const fileConfig = {
     provider: "openai",
     modelId: "gpt-file-model",
   };
 
-  const inherited = withEnv(
+  const inherited = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.modelId]: undefined,
     },
     () => resolveRuntimeConfig(fileConfig),
   );
-  const overridden = withEnv(
+  const overridden = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.modelId]: "  gpt-env-model  ",
     },
     () => resolveRuntimeConfig(fileConfig),
   );
-  const cleared = withEnv(
+  const cleared = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.modelId]: "",
     },
@@ -184,8 +185,8 @@ test("SKILLPACK_MODEL_ID overrides file model config only when explicitly set", 
   assert.equal(cleared.modelId, undefined);
 });
 
-test("explicit empty SKILLPACK_API_KEY overrides file config and provider env fallback", () => {
-  const resolved = withEnv(
+test("explicit empty SKILLPACK_API_KEY overrides file config and provider env fallback", async () => {
+  const resolved = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.apiKey]: "",
       OPENAI_API_KEY: "fallback-key",
@@ -201,14 +202,14 @@ test("explicit empty SKILLPACK_API_KEY overrides file config and provider env fa
   assert.equal(resolved.provider, "anthropic");
 });
 
-test("SKILLPACK_REASONING parses true and false values", () => {
-  const enabled = withEnv(
+test("SKILLPACK_REASONING parses true and false values", async () => {
+  const enabled = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.reasoning]: "true",
     },
     () => resolveRuntimeConfig({}),
   );
-  const disabled = withEnv(
+  const disabled = await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.reasoning]: "false",
     },
@@ -219,10 +220,10 @@ test("SKILLPACK_REASONING parses true and false values", () => {
   assert.equal(disabled.reasoning, false);
 });
 
-test("saving unrelated config does not persist skillpack runtime env overrides", () => {
+test("saving unrelated config does not persist skillpack runtime env overrides", async () => {
   const rootDir = createTempRootDir();
 
-  withEnv(
+  await withEnv(
     {
       [SKILLPACK_RUNTIME_ENV.apiKey]: "frevana-token",
       [SKILLPACK_RUNTIME_ENV.provider]: "openai",
@@ -231,9 +232,9 @@ test("saving unrelated config does not persist skillpack runtime env overrides",
       [SKILLPACK_RUNTIME_ENV.apiProtocol]: "openai-completions",
       [SKILLPACK_RUNTIME_ENV.reasoning]: "true",
     },
-    () => {
+    async () => {
       configManager.load(rootDir);
-      configManager.save(rootDir, {
+      await configManager.save(rootDir, {
         adapters: {
           telegram: { token: "tg-token" },
         },
@@ -249,5 +250,57 @@ test("saving unrelated config does not persist skillpack runtime env overrides",
     adapters: {
       telegram: { token: "tg-token" },
     },
+  });
+});
+
+test("runtime disposal waits for a rotated OAuth credential to survive a concurrent config save", async (t) => {
+  const rootDir = createTempRootDir();
+  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  await withEnv({ PI_CODING_AGENT_DIR: path.join(rootDir, "pi") }, async () => {
+    configManager.load(rootDir);
+    await configManager.save(rootDir, { amazonAeo: { brandName: "Initial" } });
+    const manager = new PiRuntimeManager({
+      apiKey: "", provider: "fixture", modelId: "fixture", rootDir,
+      lifecycleHandler: {
+        requestRestart: async () => ({ success: true }),
+        requestShutdown: async () => ({ success: true }),
+      },
+    });
+    const runtime = await manager.initialize();
+    let releaseRefresh: () => void = () => {};
+    let beginRefresh: () => void = () => {};
+    const started = new Promise<void>((resolve) => { beginRefresh = resolve; });
+    const finish = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+    const provider = "fixture-oauth";
+    runtime.registerNativeProvider({
+      id: provider, name: "Fixture OAuth",
+      getModels: () => [],
+      stream: () => { throw new Error("No model request expected"); },
+      streamSimple: () => { throw new Error("No model request expected"); },
+      auth: {
+        oauth: {
+          name: "Fixture OAuth",
+          login: async () => ({ type: "oauth", access: "old-access", refresh: "old-refresh", expires: 0 }),
+          refresh: async () => {
+            beginRefresh();
+            await finish;
+            return { type: "oauth", access: "new-access", refresh: "new-refresh", expires: Date.now() + 3600_000 };
+          },
+          toAuth: async (credential) => ({ apiKey: credential.access }),
+        },
+      },
+    });
+    await manager.login(provider, { prompt: async () => "", notify: () => {} });
+    const auth = runtime.getAuth(provider).catch(() => undefined);
+    await started;
+    const save = configManager.save(rootDir, { amazonAeo: { brandName: "Edited" } });
+    const disposing = manager.dispose();
+    releaseRefresh();
+    await Promise.all([auth, save, disposing]);
+
+    const stored = JSON.parse(fs.readFileSync(path.join(rootDir, "data", "config.json"), "utf-8"));
+    assert.equal(stored._auth[provider].refresh, "new-refresh");
+    assert.deepEqual(stored.amazonAeo, { brandName: "Edited" });
+    assert.equal("_auth" in configManager.getConfig(), false);
   });
 });

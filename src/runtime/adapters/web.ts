@@ -44,6 +44,7 @@ export function getRuntimeConfigSignature(config: DataConfig): string {
     baseUrl: config.baseUrl || "",
     modelId: config.modelId || "",
     apiProtocol: config.apiProtocol || "",
+    reasoning: config.reasoning,
     telegramToken: config.adapters?.telegram?.token || "",
     slackBotToken: config.adapters?.slack?.botToken || "",
     slackAppToken: config.adapters?.slack?.appToken || "",
@@ -76,6 +77,16 @@ function resolveDownloadFilePath(
 // WebAdapter
 // ---------------------------------------------------------------------------
 
+interface OAuthLogin {
+  provider: string;
+  controller: AbortController;
+  status: "pending" | "connected" | "error";
+  authUrl?: string;
+  error?: string;
+  submitCode?: (code: string) => void;
+  finished?: Promise<void>;
+}
+
 export class WebAdapter implements PlatformAdapter {
   readonly name = "web";
 
@@ -83,6 +94,7 @@ export class WebAdapter implements PlatformAdapter {
   private agent: IPackAgent | null = null;
   private ipcBroadcaster: IpcBroadcaster | null = null;
   private conversationService: ConversationService | null = null;
+  private oauthLogin?: OAuthLogin;
   private socketsByChannel = new Map<string, Set<WebSocket>>();
 
   async start(ctx: AdapterContext): Promise<void> {
@@ -91,22 +103,16 @@ export class WebAdapter implements PlatformAdapter {
     this.ipcBroadcaster = ctx.ipcBroadcaster ?? null;
     this.conversationService = new ConversationService(rootDir);
 
-    // -- API key & provider (in-memory, can be overridden by frontend) ------
-
-    const currentConf = configManager.getConfig();
-    let apiKey = currentConf.apiKey || "";
-    let currentProvider = currentConf.provider || "openai";
-
     // -- HTTP API routes ----------------------------------------------------
 
-    app.get("/api/config", (_req, res) => {
+    app.get("/api/config", async (_req, res) => {
       const config = getPackConfig(rootDir);
       const conf = configManager.getConfig();
       const currentProvider = conf.provider || "openai";
       const providerMeta = SUPPORTED_PROVIDERS[currentProvider];
 
       const oauthConnected = providerMeta?.authType === "oauth"
-        ? agent.getAuthStorage().hasAuth(currentProvider)
+        ? await agent.hasAuth(currentProvider, "oauth")
         : false;
 
       res.json({
@@ -131,106 +137,129 @@ export class WebAdapter implements PlatformAdapter {
       res.json(config.skills || []);
     });
 
-    app.post("/api/config/update", (req, res) => {
-      const { key, provider, baseUrl, modelId, apiProtocol, adapters } = req.body;
-      const updates: any = {};
-      const beforeConfig = JSON.parse(JSON.stringify(configManager.getConfig()));
-
-      if (key !== undefined) {
-        updates.apiKey = key;
-        apiKey = key;
-      }
-      if (provider !== undefined) {
-        updates.provider = provider;
-        currentProvider = provider;
-      }
-      if (baseUrl !== undefined) {
-        updates.baseUrl = baseUrl;
-      }
-      if (modelId !== undefined) {
-        updates.modelId = modelId;
-      }
-      if (apiProtocol !== undefined) {
-        updates.apiProtocol = apiProtocol;
-      }
-      if (adapters !== undefined) {
-        updates.adapters = adapters;
-      }
-
-      configManager.save(rootDir, updates);
-
-      // Sink changes into the agent immediately
-      agent.updateAuth(currentProvider, apiKey);
-
-      const afterConfig = configManager.getConfig();
-      const requiresRestart = getRuntimeConfigSignature(beforeConfig) !== getRuntimeConfigSignature(afterConfig);
-
+    app.post("/api/config/update", async (req, res) => {
+      const { key, provider, baseUrl, modelId, apiProtocol, reasoning, adapters } = req.body;
+      const before = configManager.getConfig();
+      await configManager.save(rootDir, {
+        apiKey: key, provider, baseUrl, modelId, apiProtocol, reasoning, adapters,
+      });
+      const updated = configManager.getConfig();
+      const nextProvider = updated.provider || "openai";
+      await agent.updateAuth(nextProvider, SUPPORTED_PROVIDERS[nextProvider]?.authType === "oauth"
+        ? undefined
+        : updated.apiKey);
       res.json({
-        ...afterConfig,
-        requiresRestart
+        ...updated,
+        requiresRestart: getRuntimeConfigSignature(before) !== getRuntimeConfigSignature(updated),
       });
     });
 
-    // -- OAuth API routes ----------------------------------------------------
-
     app.post("/api/oauth/login", async (req, res) => {
       const { provider } = req.body;
-      const meta = SUPPORTED_PROVIDERS[provider];
-      if (!meta || meta.authType !== "oauth") {
+      if (SUPPORTED_PROVIDERS[provider]?.authType !== "oauth") {
         return res.status(400).json({ error: "Provider does not support OAuth" });
       }
-
-      try {
-        const authStorage = agent.getAuthStorage();
-        let authUrl = "";
-
-        // Start login flow. Results in authUrl via callback.
-        const loginPromise = authStorage.login(provider, {
-          onAuth: (info: any) => {
-            authUrl = info.url;
-          },
-          onPrompt: async (prompt: any) => {
-            // For Web UI, we don't handle manual prompt yet.
-            return "";
-          },
-          onProgress: (msg: string) => {
-            console.log(`[OAuth] ${provider} login progress: ${msg}`);
-          },
-        });
-
-        // Wait for authUrl to be populated (small delay as SDK starts local server)
-        await new Promise((r) => setTimeout(r, 1500));
-
-        if (authUrl) {
-          res.json({ status: "pending", authUrl });
-        } else {
-          // If it didn't populate yet, it might still be working or failed.
-          res.json({ status: "pending" });
-        }
-
-        // The promise continues in the background.
-        loginPromise.catch((err: any) => {
-          console.error(`[OAuth] ${provider} login error:`, err);
-        });
-      } catch (err: any) {
-        res.status(500).json({ error: String(err) });
+      if (this.oauthLogin?.status === "pending") {
+        return res.status(409).json({ error: "An OAuth login is already in progress." });
       }
+      const flow: OAuthLogin = {
+        provider,
+        status: "pending",
+        controller: new AbortController(),
+      };
+      this.oauthLogin = flow;
+      const timeout = setTimeout(() => flow.controller.abort(new Error("OAuth login timed out.")), 300_000);
+      const linkReady = new Promise<void>((resolve) => {
+        flow.finished = agent.login(provider, {
+          signal: flow.controller.signal,
+          prompt: async (prompt) => {
+            if (prompt.type === "select" && prompt.options.some((option) => option.id === "browser")) {
+              return "browser";
+            }
+            if (prompt.type !== "manual_code") throw new Error("Unsupported OAuth prompt.");
+            const signal = prompt.signal
+              ? AbortSignal.any([prompt.signal, flow.controller.signal])
+              : flow.controller.signal;
+            signal.throwIfAborted();
+            return new Promise<string>((accept, reject) => {
+              const cancel = () => {
+                flow.submitCode = undefined;
+                reject(signal.reason);
+              };
+              signal.addEventListener("abort", cancel, { once: true });
+              flow.submitCode = (code) => {
+                signal.removeEventListener("abort", cancel);
+                flow.submitCode = undefined;
+                accept(code);
+              };
+            });
+          },
+          notify: (event) => {
+            if (event.type === "auth_url") {
+              flow.authUrl = event.url;
+              resolve();
+            }
+          },
+        }).then(() => {
+          flow.status = "connected";
+        }, (error) => {
+          flow.status = "error";
+          const reason = flow.controller.signal.aborted ? flow.controller.signal.reason : error;
+          flow.error = reason instanceof Error ? reason.message : String(reason);
+        }).finally(() => {
+          clearTimeout(timeout);
+          flow.submitCode = undefined;
+          resolve();
+        });
+      });
+      await linkReady;
+      res.json(this.getOAuthLoginStatus(flow));
     });
 
-    app.get("/api/oauth/status", (_req, res) => {
-      const conf = configManager.getConfig();
-      const provider = conf.provider || "openai";
-      const meta = SUPPORTED_PROVIDERS[provider];
-      if (!meta || meta.authType !== "oauth") {
-        return res.json({ connected: false });
+    app.get("/api/oauth/status", async (req, res) => {
+      const provider = typeof req.query.provider === "string"
+        ? req.query.provider
+        : configManager.getConfig().provider || "openai";
+      const flow = this.oauthLogin?.provider === provider ? this.oauthLogin : undefined;
+      if (flow?.status === "pending" || flow?.status === "error") {
+        return res.json(this.getOAuthLoginStatus(flow));
       }
-      const connected = agent.getAuthStorage().hasAuth(provider);
+      const connected = SUPPORTED_PROVIDERS[provider]?.authType === "oauth" &&
+        await agent.hasAuth(provider, "oauth");
       res.json({ connected, provider });
     });
 
-    app.post("/api/oauth/logout", (req, res) => {
+    app.post("/api/oauth/code", (req, res) => {
+      const { provider, code } = req.body;
+      const flow = this.oauthLogin;
+      if (flow?.provider !== provider || !flow?.submitCode || typeof code !== "string" || !code.trim()) {
+        return res.status(400).json({ error: "No OAuth login is waiting for a redirect URL or code." });
+      }
+      flow.submitCode(code.trim());
+      res.json({ success: true });
+    });
+
+    app.post("/api/oauth/cancel", async (req, res) => {
+      const flow = this.oauthLogin;
+      if (flow?.provider === req.body.provider && flow?.status === "pending") {
+        flow.controller.abort(new Error("OAuth login cancelled."));
+        await flow.finished;
+      }
+      res.json({ success: true });
+    });
+
+    app.post("/api/oauth/logout", async (req, res) => {
       const { provider } = req.body;
-      agent.getAuthStorage().logout(provider);
+      if (SUPPORTED_PROVIDERS[provider]?.authType !== "oauth") {
+        return res.status(400).json({ error: "Provider does not support OAuth" });
+      }
+      const flow = this.oauthLogin;
+      if (flow && flow.provider === provider) {
+        flow.controller.abort(new Error("OAuth login cancelled."));
+        await flow.finished;
+        this.oauthLogin = undefined;
+      }
+      await agent.logout(provider);
       res.json({ success: true });
     });
 
@@ -410,37 +439,42 @@ export class WebAdapter implements PlatformAdapter {
     });
 
     this.wss.on("connection", (ws: WebSocket, request) => {
-      const url = new URL(
-        request.url ?? "/",
-        `http://${request.headers.host || "127.0.0.1"}`,
-      );
-      const _reqProvider =
-        url.searchParams.get("provider") || currentProvider;
+      const url = new URL(request.url ?? "/", "http://localhost");
+      const config = configManager.getConfig();
+      const provider = url.searchParams.get("provider") || config.provider || "openai";
+      const type = SUPPORTED_PROVIDERS[provider]?.authType ?? "api_key";
 
-      const providerMeta = SUPPORTED_PROVIDERS[_reqProvider];
-      const hasAuth = providerMeta?.authType === "oauth"
-        ? agent.getAuthStorage().hasAuth(_reqProvider)
-        : !!apiKey;
-
-      if (!hasAuth) {
-        ws.send(JSON.stringify({ error: "Please configure authentication first" }));
+      void agent.hasAuth(provider, type).then((hasAuth) => {
+        if (!hasAuth) {
+          ws.send(JSON.stringify({ error: "Please configure authentication first" }));
+          ws.close();
+          return;
+        }
+        if (ws.readyState === ws.OPEN) this.handleWsConnection(ws, DEFAULT_WEB_CHANNEL_ID, agent);
+      }).catch(() => {
+        ws.send(JSON.stringify({ error: "Could not check authentication" }));
         ws.close();
-        return;
-      }
-
-      const requestedChannelId = url.searchParams.get("channelId");
-      const channelId =
-        requestedChannelId && requestedChannelId === DEFAULT_WEB_CHANNEL_ID
-          ? requestedChannelId
-          : DEFAULT_WEB_CHANNEL_ID;
-
-      this.handleWsConnection(ws, channelId, agent);
+      });
     });
 
     console.log("[WebAdapter] Started");
   }
 
+  private getOAuthLoginStatus(flow: OAuthLogin) {
+    return {
+      status: flow.status,
+      connected: flow.status === "connected",
+      provider: flow.provider,
+      authUrl: flow.status === "pending" ? flow.authUrl : undefined,
+      canSubmitCode: !!flow.submitCode,
+      error: flow.error,
+    };
+  }
+
   async stop(): Promise<void> {
+    const flow = this.oauthLogin;
+    flow?.controller.abort(new Error("The SkillPack runtime is shutting down."));
+    await flow?.finished;
     if (this.wss) {
       for (const client of this.wss.clients) {
         client.close();
@@ -528,7 +562,7 @@ export class WebAdapter implements PlatformAdapter {
     ws.on("close", () => {
       this.removeSocket(channelId, ws);
       if (channelId !== DEFAULT_WEB_CHANNEL_ID) {
-        agent.dispose(channelId);
+        void agent.dispose(channelId);
       }
     });
   }

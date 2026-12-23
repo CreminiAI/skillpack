@@ -1,7 +1,6 @@
 import express from "express";
 import path from "node:path";
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { exec } from "node:child_process";
 
@@ -16,8 +15,7 @@ import {
   canonicalizeDir,
 } from "./registry.js";
 import { loadConfig as loadPackConfig } from "../pack-config.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { packageRoot } from "../shared/package-paths.js";
 
 export interface ServerOptions {
   rootDir: string;
@@ -73,7 +71,7 @@ export async function startServer(options: ServerOptions): Promise<void> {
   // Read runtime configuration: data/config.json first, env vars override
   // ---------------------------------------------------------------------------
 
-  const dataConfig = configManager.load(rootDir);
+  const dataConfig = configManager.load(rootDir, runtimeMode);
   const apiKey = dataConfig.apiKey || "";
   const provider = dataConfig.provider || "openai";
   const canonicalRootDir = canonicalizeDir(rootDir);
@@ -91,7 +89,6 @@ export async function startServer(options: ServerOptions): Promise<void> {
   // ---------------------------------------------------------------------------
 
   // Resolve web directory: prefer rootDir/web, fallback to package-distributed web/
-  const packageRoot = path.resolve(__dirname, "..");
   const webDir = fs.existsSync(path.join(rootDir, "web"))
     ? path.join(rootDir, "web")
     : path.join(packageRoot, "web");
@@ -129,6 +126,7 @@ export async function startServer(options: ServerOptions): Promise<void> {
     baseUrl,
     apiProtocol,
     reasoning,
+    runtimeMode,
     hostRequestHeadersEnabled:
       runtimeMode === "embedded" &&
       process.env.SKILLPACK_HOST_REQUEST_HEADERS === "1",
@@ -137,6 +135,13 @@ export async function startServer(options: ServerOptions): Promise<void> {
       process.env.SKILLPACK_HOST_MCP_TOOLS === "1",
     lifecycleHandler: lifecycle,
   });
+  await agent.initialize();
+  lifecycle.registerRuntime(
+    () => agent.shutdown(),
+    () => {
+      if (runtimeMode === "standalone") registryDeregister(canonicalRootDir, process.pid);
+    },
+  );
 
   // ---------------------------------------------------------------------------
   // Start adapters
@@ -351,12 +356,10 @@ export async function startServer(options: ServerOptions): Promise<void> {
   };
 
   process.on("SIGINT", () => {
-    registryDeregister(canonicalRootDir, process.pid);
     void lifecycle.requestShutdown("signal");
   });
 
   process.on("SIGTERM", () => {
-    registryDeregister(canonicalRootDir, process.pid);
     void lifecycle.requestShutdown("signal");
   });
 

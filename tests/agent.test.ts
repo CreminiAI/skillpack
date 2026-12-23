@@ -3,164 +3,87 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { createGatewayModel } from "../src/runtime/pi/pi-model-resolver.js";
+import { RunHandle, runPiTurn, sanitizeRequestHeaders } from "../src/runtime/pi/pi-turn-runner.js";
 
 import {
   PackAgent,
-  applyRequestHeadersToModel,
   buildActiveToolNames,
   buildSystemPromptOverrides,
-  createCustomProviderModelConfig,
   readAdditionalSkillPaths,
   readFrevanaSystemPrompts,
-  sanitizeRequestHeaders,
 } from "../src/runtime/agent.js";
 
-test("request headers are sanitized and restored after a model call", () => {
+test("request headers preserve business metadata and protect provider auth and affinity", () => {
   const sanitized = sanitizeRequestHeaders({
-    "X-Agent-Run-Id": "run-1",
+    "X-Frevana-Agent-Run-Id": "run-1",
     Authorization: "must-not-override-auth",
+    "X-Session-Id": "must-not-override-affinity",
     "Bad Header": "ignored",
     "X-Injection": "one\r\ntwo",
   });
-  assert.deepEqual(sanitized, { "X-Agent-Run-Id": "run-1" });
-
-  const model = { headers: { "X-Existing": "kept" } };
-  const restore = applyRequestHeadersToModel(model, sanitized);
-  assert.deepEqual(model.headers, {
-    "X-Existing": "kept",
-    "X-Agent-Run-Id": "run-1",
-  });
-  restore();
-  assert.deepEqual(model.headers, { "X-Existing": "kept" });
+  assert.deepEqual(sanitized, { "X-Frevana-Agent-Run-Id": "run-1" });
 });
 
-test("handleMessage forwards the final agent_end after an automatic retry", async () => {
-  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "skillpack-agent-"));
-  const listeners = new Set<(event: { type: string }) => void>();
+test("one run encloses retries, discards the failed partial attempt and retains committed tool text", async () => {
+  const forwarded: string[] = [];
+  let listener: (event: AgentSessionEvent) => void;
+  const run = new RunHandle(event => forwarded.push(
+    event.type === "text_delta" ? event.delta : event.type,
+  ));
+  const emit = (event: unknown) => listener(event as AgentSessionEvent);
+  const delta = (text: string) => emit({
+    type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text },
+  });
+  const end = (text: string, stopReason: string) => emit({
+    type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason },
+  });
   const session = {
-    _agentEventQueue: Promise.resolve(),
-    state: { messages: [] },
-    systemPrompt: "",
-    subscribe(listener: (event: { type: string }) => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    subscribe(next: typeof listener) {
+      listener = next;
+      return () => {};
     },
     async prompt() {
-      for (const type of [
-        "agent_start",
-        "agent_end",
-        "agent_start",
-        "agent_end",
-      ]) {
-        for (const listener of listeners) {
-          listener({ type });
-        }
-      }
+      emit({ type: "agent_start" });
+      emit({ type: "agent_end", willRetry: true });
+      emit({ type: "auto_retry_start" });
+      emit({ type: "agent_start" });
+      delta("Checked. ");
+      end("Checked. ", "toolUse");
+      delta("STALE-");
+      end("STALE-", "error");
+      emit({ type: "agent_end", willRetry: true });
+      emit({ type: "auto_retry_start" });
+      emit({ type: "agent_start" });
+      delta("VALID");
+      end("VALID", "stop");
+      emit({ type: "agent_end", willRetry: false });
+      emit({ type: "agent_settled", aborted: false });
     },
-  };
-  const channelSession = {
-    session,
-    running: false,
-    pending: Promise.resolve(),
-    fileOutputCallbackRef: { current: null },
-    delegatedToolRunContextRef: { current: null },
-  };
-  const agent = new PackAgent({
-    apiKey: "",
-    rootDir,
-    provider: "openai",
-    modelId: "gpt-5.4",
-    lifecycleHandler: {
-      requestRestart: async () => ({ success: true }),
-      requestShutdown: async () => ({ success: true }),
-    },
-  });
-  const events: string[] = [];
-
-  (agent as any).getOrCreateSession = async () => channelSession;
-
-  try {
-    await agent.handleMessage(
-      "scheduler",
-      "scheduler-video",
-      "render",
-      (event) => {
-        events.push(event.type);
-      },
-    );
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-  }
-
-  assert.deepEqual(events, [
-    "agent_start",
-    "agent_end",
-    "agent_start",
-    "agent_end",
+  } as unknown as AgentSession;
+  const result = await runPiTurn(session, run, "test", {});
+  run.finish();
+  assert.deepEqual(result, { stopReason: "stop", finalText: "Checked. VALID" });
+  assert.deepEqual(forwarded, [
+    "agent_start", "message_start", "Checked. ", "message_end",
+    "message_start", "STALE-", "stream_reset",
+    "message_start", "VALID", "message_end", "agent_end",
   ]);
 });
 
-test("handleMessage applies provider headers only for the current run", async () => {
-  const rootDir = fs.mkdtempSync(
-    path.join(os.tmpdir(), "skillpack-agent-headers-"),
-  );
-  const model = { headers: { "X-Base": "base" } };
-  let receivedContext:
-    | { runId: string; channelId: string; jobId?: string; triggerType: string }
-    | undefined;
-  const session = {
-    model,
-    _agentEventQueue: Promise.resolve(),
-    state: { messages: [] },
-    systemPrompt: "",
-    subscribe() {
-      return () => undefined;
-    },
-    async prompt() {
-      assert.equal(model.headers["X-Base"], "base");
-      assert.equal(
-        (model.headers as Record<string, string>)["X-Execution-Run"],
-        receivedContext?.runId,
-      );
-    },
-  };
-  const channelSession = {
-    session,
-    running: false,
-    pending: Promise.resolve(),
-    fileOutputCallbackRef: { current: null },
-    delegatedToolRunContextRef: { current: null },
-  };
-  const agent = new PackAgent({
-    apiKey: "",
-    rootDir,
-    provider: "openai",
-    modelId: "gpt-5.4",
-    requestHeadersProvider: async (context) => {
-      receivedContext = context;
-      return { "X-Execution-Run": context.runId };
-    },
-    lifecycleHandler: {
-      requestRestart: async () => ({ success: true }),
-      requestShutdown: async () => ({ success: true }),
-    },
-  });
-  (agent as any).getOrCreateSession = async () => channelSession;
-
-  try {
-    await agent.handleMessage(
-      "scheduler",
-      "scheduler-daily",
-      "run",
-      () => undefined,
-    );
-    assert.equal(receivedContext?.channelId, "scheduler-daily");
-    assert.equal(receivedContext?.jobId, "daily");
-    assert.equal(receivedContext?.triggerType, "scheduler");
-    assert.deepEqual(model.headers, { "X-Base": "base" });
-  } finally {
-    fs.rmSync(rootDir, { recursive: true, force: true });
-  }
+test("an abort seals the run when the SDK cannot settle within the cancellation budget", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const types: string[] = [];
+  const run = new RunHandle((event) => types.push(event.type));
+  run.emit({ type: "agent_start" });
+  const cancelling = run.abort();
+  t.mock.timers.tick(1_500);
+  assert.equal(await cancelling, true);
+  run.emit({ type: "text_delta", delta: "late" });
+  run.finish();
+  assert.deepEqual(types, ["agent_start", "agent_end"]);
 });
 
 test("PackAgent reuses its host IPC client for request headers", async () => {
@@ -195,77 +118,53 @@ test("PackAgent reuses its host IPC client for request headers", async () => {
     assert.deepEqual(receivedContext, context);
     assert.deepEqual(headers, { "X-Host-Run-Id": "run-1" });
   } finally {
-    hostIpcClient.dispose();
+    await agent.shutdown();
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
 });
 
-test("custom provider model config enables reasoning when requested", () => {
-  const customModel = createCustomProviderModelConfig({
+test("gateway enables explicit reasoning and budgets unlisted models", () => {
+  const model = createGatewayModel({
     provider: "openai",
-    modelId: "gpt-5.4",
+    modelId: "unlisted-reasoning-model",
     apiProtocol: "openai-completions",
     reasoning: true,
   });
-
-  assert.equal(customModel.api, "openai-completions");
-  assert.equal(customModel.reasoning, true);
-  assert.deepEqual(customModel.input, ["text", "image"]);
+  assert.equal(model.api, "openai-completions");
+  assert.equal(model.reasoning, true);
+  assert.deepEqual(model.input, ["text", "image"]);
+  assert.equal(model.maxTokens, 16_384);
 });
 
-test("custom provider model config reuses registry metadata except api", () => {
-  const customModel = createCustomProviderModelConfig(
-    {
-      provider: "anthropic",
-      modelId: "claude-opus-4-6",
-      apiProtocol: "openai-completions",
-    },
-    {
-      find(provider, modelId) {
-        assert.equal(provider, "anthropic");
-        assert.equal(modelId, "claude-opus-4-6");
-
-        return {
-          id: "claude-opus-4-6",
-          name: "Claude Opus 4.6",
-          api: "anthropic-messages",
-          provider: "anthropic",
-          baseUrl: "https://api.anthropic.com",
-          reasoning: true,
-          thinkingLevelMap: { off: null, medium: "enabled" },
-          input: ["text"],
-          cost: {
-            input: 15,
-            output: 75,
-            cacheRead: 1.5,
-            cacheWrite: 18.75,
-          },
-          contextWindow: 200000,
-          maxTokens: 32000,
-          headers: { "x-test": "1" },
-        };
-      },
-    },
-  );
-
-  assert.equal(customModel.api, "openai-completions");
-  assert.equal(customModel.name, "Claude Opus 4.6");
-  assert.equal(customModel.reasoning, true);
-  assert.deepEqual(customModel.thinkingLevelMap, {
-    off: null,
-    medium: "enabled",
+test("gateway bounds catalog output and keeps protocol-specific mappings isolated", () => {
+  const catalog = {
+    id: "deepseek-v4.1-flash-1214",
+    name: "DeepSeek",
+    api: "openai-completions",
+    reasoning: true,
+    thinkingLevelMap: { medium: "enabled" },
+    input: ["text"],
+    contextWindow: 1_000_000,
+    maxTokens: 943_718,
+    compat: { maxTokensField: "max_tokens" },
+    headers: { Authorization: "catalog-token" },
+  } as Model<Api>;
+  const model = createGatewayModel({
+    provider: "openai",
+    modelId: catalog.id,
+    apiProtocol: "openai-responses",
+    reasoning: false,
+  }, catalog);
+  assert.equal(model.reasoning, false);
+  assert.equal(model.maxTokens, 16_384);
+  assert.equal(model.contextWindow, catalog.contextWindow);
+  assert.equal(model.thinkingLevelMap, undefined);
+  assert.deepEqual(model.compat, {
+    supportsStrictMode: false,
+    supportsAdditionalTools: false,
+    supportsToolSearch: false,
   });
-  assert.deepEqual(customModel.input, ["text"]);
-  assert.deepEqual(customModel.cost, {
-    input: 15,
-    output: 75,
-    cacheRead: 1.5,
-    cacheWrite: 18.75,
-  });
-  assert.equal(customModel.contextWindow, 200000);
-  assert.equal(customModel.maxTokens, 32000);
-  assert.deepEqual(customModel.headers, { "x-test": "1" });
-  assert.equal("baseUrl" in customModel, false);
+  assert.equal("headers" in model, false);
 });
 
 test("system prompt overrides preserve existing behavior without Frevana prompts", () => {

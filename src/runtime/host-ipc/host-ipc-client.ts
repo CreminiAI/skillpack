@@ -38,6 +38,7 @@ export interface HostIpcClientOptions {
 
 export interface HostIpcRequestOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export class HostIpcRequestTimeoutError extends Error {
@@ -77,7 +78,7 @@ export class HostIpcClient {
 
   isAvailable(): boolean {
     return (
-      typeof this.transport.send === "function" &&
+      !this.disposed && typeof this.transport.send === "function" &&
       this.transport.connected !== false
     );
   }
@@ -89,19 +90,18 @@ export class HostIpcClient {
       return;
     }
 
-    await this.request("channel_session_cleared", input);
+    await this.request("channel_session_cleared", input, { timeoutMs: 20_000 });
   }
 
   async getRequestHeaders(
     input: RequestHeadersInput,
+    signal?: AbortSignal,
   ): Promise<Record<string, string>> {
     if (!this.isAvailable()) {
       return {};
     }
 
-    const data = await this.request("get_request_headers", {
-      context: input,
-    });
+    const data = await this.request("get_request_headers", { context: input }, { timeoutMs: 20_000, signal });
     if (!isObject(data)) {
       return {};
     }
@@ -130,6 +130,8 @@ export class HostIpcClient {
     payload?: object,
     options: HostIpcRequestOptions = {},
   ): Promise<unknown> {
+    const { signal } = options;
+    signal?.throwIfAborted();
     if (!this.isAvailable()) {
       throw new Error("Host IPC channel is not available");
     }
@@ -142,16 +144,29 @@ export class HostIpcClient {
     };
 
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.pendingRequests.delete(id);
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const timer = setTimeout(() => {
+        cleanup();
         this.pendingRequests.delete(id);
         reject(new HostIpcRequestTimeoutError(type));
       }, options.timeoutMs ?? this.timeoutMs);
 
-      this.pendingRequests.set(id, { resolve, reject, timer });
+      this.pendingRequests.set(id, {
+        resolve: (data) => { cleanup(); resolve(data); },
+        reject: (error) => { cleanup(); reject(error); },
+        timer,
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
         this.transport.send!(request);
       } catch (error) {
+        cleanup();
         clearTimeout(timer);
         this.pendingRequests.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));

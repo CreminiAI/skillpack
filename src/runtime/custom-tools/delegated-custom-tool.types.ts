@@ -47,9 +47,11 @@ export interface DelegatedCustomToolExecutionInput {
 export interface DelegatedCustomToolExecutor {
   executeTool(
     input: DelegatedCustomToolExecutionInput,
+    signal?: AbortSignal,
   ): Promise<DelegatedCustomToolResult>;
 }
 
 export type DelegatedToolRunContextRef = {
   current: DelegatedToolRunContext | null;
+  signal?: AbortSignal;
 };

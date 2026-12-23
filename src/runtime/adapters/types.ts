@@ -1,5 +1,7 @@
 import type { Server } from "node:http";
 import type { Express } from "express";
+import type { AuthInteraction } from "@earendil-works/pi-ai";
+import type { RuntimeMode } from "../config.js";
 
 // ---------------------------------------------------------------------------
 // Bot Commands
@@ -104,7 +106,13 @@ export interface SessionInfo {
 
 export interface HandleResult {
   stopReason: string;
+  finalText: string;
   errorMessage?: string;
+}
+
+export interface RunOptions {
+  runId?: string;
+  configurationReady?: Promise<void>;
 }
 
 export interface AgentExecutionContext {
@@ -127,6 +135,7 @@ export interface PackAgentOptions {
   baseUrl?: string;
   apiProtocol?: "openai-responses" | "openai-completions";
   reasoning?: boolean;
+  runtimeMode?: RuntimeMode;
   requestHeadersProvider?: RequestHeadersProvider;
   hostRequestHeadersEnabled?: boolean;
   hostMcpToolsEnabled?: boolean;
@@ -145,19 +154,20 @@ export interface IPackAgent {
     text: string,
     onEvent: (event: AgentEvent) => void,
     attachments?: ChannelAttachment[],
+    options?: RunOptions,
   ): Promise<HandleResult>;
 
   /** Handle a built-in bot command */
   handleCommand(command: BotCommand, channelId: string): Promise<CommandResult>;
 
   /** Abort the current run for a channel */
-  abort(channelId: string): void;
+  abort(channelId: string, runId?: string): Promise<boolean>;
 
   /** Check if a channel is currently running */
   isRunning(channelId: string): boolean;
 
   /** Dispose the session for a channel */
-  dispose(channelId: string): void;
+  dispose(channelId: string): Promise<void>;
 
   /** Reserved: list all sessions */
   listSessions(): SessionInfo[];
@@ -168,11 +178,12 @@ export interface IPackAgent {
   /** Get in-memory active channel IDs */
   getActiveChannelIds(): string[];
 
-  /** Get the shared AuthStorage instance (used by OAuth API endpoints) */
-  getAuthStorage(): any;
+  hasAuth(provider: string, type: "api_key" | "oauth"): Promise<boolean>;
+  login(provider: string, interaction: AuthInteraction): Promise<void>;
+  logout(provider: string): Promise<void>;
 
   /** Update runtime auth when provider/apiKey changes */
-  updateAuth(provider: string, apiKey?: string): void;
+  updateAuth(provider: string, apiKey?: string): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +192,8 @@ export interface IPackAgent {
 
 export type AgentEvent =
   | { type: "agent_start" }
-  | { type: "agent_end" }
+  | { type: "agent_end"; aborted?: boolean; failed?: boolean }
+  | { type: "stream_reset" }
   | { type: "message_start"; role: string }
   | { type: "message_end"; role: string }
   | { type: "text_delta"; delta: string }
@@ -219,7 +231,7 @@ export interface IpcBroadcaster {
     sender: { id: string; username: string },
     text: string,
   ): void;
-  broadcastAgentEvent(channelId: string, event: AgentEvent): void;
+  broadcastAgentEvent(channelId: string, event: AgentEvent, runId?: string): void;
 }
 
 // ---------------------------------------------------------------------------

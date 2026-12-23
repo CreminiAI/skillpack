@@ -15,18 +15,20 @@ export function createDelegatedMcpTools(
     label: definition.name,
     description: definition.description ?? "MCP tool",
     parameters: definition.inputSchema as TSchema,
-    async execute(toolCallId, params) {
+    async execute(toolCallId, params, toolSignal) {
       const runContext = runContextRef.current;
       if (!runContext) {
         throw new Error(`MCP tool ${definition.name} is not available outside an active run.`);
       }
 
+      const signal = runContextRef.signal ?? toolSignal;
+      signal?.throwIfAborted();
       const result = await client.executeTool({
         toolId: definition.toolId,
         toolCallId,
         runContext,
         arguments: params,
-      });
+      }, signal);
       if (result.isError) {
         const message = result.content
           .filter((item): item is { type: "text"; text: string } => item.type === "text")

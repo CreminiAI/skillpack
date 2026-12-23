@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { packageRoot } from "../shared/package-paths.js";
 import path from "node:path";
 import inquirer from "inquirer";
 import chalk from "chalk";
@@ -95,9 +96,7 @@ async function readConfigSource(source: string): Promise<PackConfig> {
  * Copy templates/start.sh and templates/start.bat to workDir.
  */
 function copyStartTemplates(workDir: string): void {
-  const templateDir = path.resolve(
-    new URL("../templates", import.meta.url).pathname,
-  );
+  const templateDir = path.join(packageRoot, "templates");
 
   for (const file of ["start.sh", "start.bat"]) {
     const src = path.join(templateDir, file);

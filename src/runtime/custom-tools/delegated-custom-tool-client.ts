@@ -93,23 +93,24 @@ export class DelegatedCustomToolClient
   }
 
   isAvailable(): boolean {
-    return typeof this.transport.send === "function" && this.transport.connected !== false;
+    return !this.disposed && typeof this.transport.send === "function" && this.transport.connected !== false;
   }
 
-  async listDefinitions(): Promise<DelegatedCustomToolDefinition[]> {
+  async listDefinitions(signal?: AbortSignal): Promise<DelegatedCustomToolDefinition[]> {
     if (!this.isAvailable()) {
       return [];
     }
 
-    const data = await this.sendRequest("get_custom_tool_definitions");
+    const data = await this.sendRequest("get_custom_tool_definitions", undefined, signal, 20_000);
     assertToolDefinitions(data);
     return data;
   }
 
   async executeTool(
     input: DelegatedCustomToolExecutionInput,
+    signal?: AbortSignal,
   ): Promise<DelegatedCustomToolResult> {
-    const data = await this.sendRequest("execute_custom_tool", input);
+    const data = await this.sendRequest("execute_custom_tool", input, signal);
     assertToolResult(data);
     return data;
   }
@@ -127,7 +128,10 @@ export class DelegatedCustomToolClient
   private sendRequest(
     type: DelegatedRequestType,
     payload?: object,
+    signal?: AbortSignal,
+    timeoutMs = this.timeoutMs,
   ): Promise<unknown> {
+    signal?.throwIfAborted();
     if (!this.isAvailable()) {
       throw new Error("Delegated custom tool IPC channel is not available");
     }
@@ -140,16 +144,29 @@ export class DelegatedCustomToolClient
     };
 
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.pendingRequests.delete(id);
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const timer = setTimeout(() => {
+        cleanup();
         this.pendingRequests.delete(id);
         reject(new Error(`Delegated custom tool request timed out: ${type}`));
-      }, this.timeoutMs);
+      }, timeoutMs);
 
-      this.pendingRequests.set(id, { resolve, reject, timer });
+      this.pendingRequests.set(id, {
+        resolve: (data) => { cleanup(); resolve(data); },
+        reject: (error) => { cleanup(); reject(error); },
+        timer,
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
         this.transport.send!(request);
       } catch (error) {
+        cleanup();
         clearTimeout(timer);
         this.pendingRequests.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));

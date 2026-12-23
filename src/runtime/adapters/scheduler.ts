@@ -6,6 +6,7 @@ import type {
   IPackAgent,
   AgentEvent,
   IpcBroadcaster,
+  RunOptions,
 } from "./types.js";
 import {
   loadJobFile,
@@ -219,7 +220,8 @@ export class SchedulerAdapter implements PlatformAdapter {
    */
   private async runJob(
     jobConfig: ScheduledJobConfig,
-  ): Promise<{ text: string; notifyFailed: boolean }> {
+    options?: RunOptions,
+  ): Promise<{ text: string; notifyFailed: boolean; agentFailed: boolean; errorMessage?: string }> {
     const channelId = `scheduler-${jobConfig.id}`;
     const job = this.jobs.get(jobConfig.id);
 
@@ -227,7 +229,7 @@ export class SchedulerAdapter implements PlatformAdapter {
       console.warn(
         `[Scheduler] Job "${jobConfig.name}" is already running, skipping this trigger`,
       );
-      return { text: "", notifyFailed: false };
+      return { text: "", notifyFailed: false, agentFailed: true, errorMessage: `Job "${jobConfig.name}" is already running.` };
     }
 
     if (job) job.running = true;
@@ -235,7 +237,7 @@ export class SchedulerAdapter implements PlatformAdapter {
     console.log(`[Scheduler] Running job "${jobConfig.name}"`);
 
     let fullText = "";
-    let agentFailed = false;
+    let errorMessage: string | undefined;
     let loggedFirstTextDelta = false;
     let sawAgentStart = false;
     let sawAgentEnd = false;
@@ -259,8 +261,7 @@ export class SchedulerAdapter implements PlatformAdapter {
         );
       }
 
-      this.ipcBroadcaster?.broadcastAgentEvent(channelId, event);
-      if (event.type === "text_delta") fullText += event.delta;
+      this.ipcBroadcaster?.broadcastAgentEvent(channelId, event, options?.runId);
       if (event.type === "file_output") {
         pendingFiles.push({
           filePath: event.filePath,
@@ -278,27 +279,28 @@ export class SchedulerAdapter implements PlatformAdapter {
         jobConfig.prompt,
         onEvent,
         undefined,
+        options,
       );
-      this.ensureTerminalAgentEvent(channelId, sawAgentStart, sawAgentEnd, onEvent);
 
-      if (result.errorMessage) {
-        fullText = `❌ 定时任务 "${jobConfig.name}" 执行失败：${result.errorMessage}`;
-        agentFailed = true;
-        if (job) job.lastError = result.errorMessage;
-      } else {
-        if (job) job.lastError = undefined;
-      }
+      errorMessage = result.errorMessage ??
+        (result.stopReason === "aborted" ? "Scheduled run cancelled." :
+          !sawAgentStart ? "Scheduled run did not start." : undefined);
+      fullText = errorMessage
+        ? `❌ 定时任务 "${jobConfig.name}" 执行失败：${errorMessage}`
+        : result.finalText;
     } catch (err) {
-      this.ensureTerminalAgentEvent(channelId, sawAgentStart, sawAgentEnd, onEvent);
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      fullText = `❌ 定时任务 "${jobConfig.name}" 异常：${errorMsg}`;
-      agentFailed = true;
-      if (job) job.lastError = errorMsg;
+      errorMessage = err instanceof Error ? err.message : String(err);
+      fullText = `❌ 定时任务 "${jobConfig.name}" 异常：${errorMessage}`;
+    } finally {
+      if (sawAgentStart && !sawAgentEnd) {
+        onEvent({ type: "agent_end", failed: !!errorMessage });
+      }
     }
 
     // Update run timestamp
     if (job) {
       job.lastRunAt = new Date().toISOString();
+      job.lastError = errorMessage;
       job.lastResult = fullText.slice(0, 200);
     }
 
@@ -320,7 +322,7 @@ export class SchedulerAdapter implements PlatformAdapter {
         );
         // Append notify failure to lastError so it's visible via API
         if (job) {
-          job.lastError = agentFailed
+          job.lastError = errorMessage
             ? `${job.lastError}; Notify also failed: ${notifyErr}`
             : `Notify failed: ${notifyErr}`;
         }
@@ -332,7 +334,7 @@ export class SchedulerAdapter implements PlatformAdapter {
       job.notifyFailed = notifyFailed;
     }
 
-    return { text: fullText, notifyFailed };
+    return { text: fullText, notifyFailed, agentFailed: errorMessage !== undefined, errorMessage };
   }
 
   private async clearJobContext(channelId: string): Promise<void> {
@@ -342,20 +344,6 @@ export class SchedulerAdapter implements PlatformAdapter {
       throw new Error(result.message || `Failed to clear context for ${channelId}`);
     }
     console.log(`[Scheduler] Context cleared for ${channelId}`);
-  }
-
-  private ensureTerminalAgentEvent(
-    channelId: string,
-    sawAgentStart: boolean,
-    sawAgentEnd: boolean,
-    onEvent: (event: AgentEvent) => void,
-  ): void {
-    if (!sawAgentStart || sawAgentEnd) {
-      return;
-    }
-
-    console.log(`[Scheduler] Synthesizing agent_end for ${channelId}`);
-    onEvent({ type: "agent_end" });
   }
 
   // -------------------------------------------------------------------------
@@ -480,13 +468,16 @@ export class SchedulerAdapter implements PlatformAdapter {
   /**
    * Manually trigger a job (runs immediately, ignoring cron schedule).
    */
-  async triggerJob(id: string): Promise<{ success: boolean; message: string }> {
+  async triggerJob(id: string, options?: RunOptions): Promise<{ success: boolean; message: string }> {
     const job = this.jobs.get(id);
     if (!job) {
       return { success: false, message: `Job "${id}" not found.` };
     }
 
-    const { text, notifyFailed } = await this.runJob(job.config);
+    const { text, notifyFailed, agentFailed, errorMessage } = await this.runJob(job.config, options);
+    if (agentFailed) {
+      return { success: false, message: errorMessage || `Job "${job.config.name}" failed.` };
+    }
 
     if (!text) {
       return {

@@ -239,7 +239,10 @@ test("scheduler triggers jobs with the derived scheduler channelId only", async 
             channelId: args[1] as string,
             options: args[5],
           });
-          return { errorMessage: undefined };
+          const onEvent = args[3] as (event: { type: string }) => void;
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
@@ -279,9 +282,11 @@ test("scheduler can manually trigger one-time jobs", async () => {
       ...createSchedulerContext(dir),
       agent: {
         handleCommand: async () => ({ success: true }),
-        handleMessage: async (_adapter: string, channelId: string) => {
+        handleMessage: async (_adapter: string, channelId: string, _text: string, onEvent: (event: { type: string }) => void) => {
           calls.push(channelId);
-          return { errorMessage: undefined };
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
@@ -335,7 +340,7 @@ test("scheduler broadcasts agent events over IPC", async () => {
           onEvent({ type: "agent_start" });
           onEvent({ type: "text_delta", delta: "Consider increasing budget." });
           onEvent({ type: "agent_end" });
-          return { errorMessage: undefined };
+          return { stopReason: "stop", finalText: "Consider increasing budget." };
         },
       },
     } as any);
@@ -396,7 +401,7 @@ test("scheduler synthesizes agent_end when the runtime omits it", async () => {
         ) => {
           onEvent({ type: "agent_start" });
           onEvent({ type: "text_delta", delta: "Consider trimming low-value searches." });
-          return { errorMessage: undefined };
+          return { stopReason: "stop", finalText: "Consider trimming low-value searches." };
         },
       },
     } as any);
@@ -450,9 +455,13 @@ test("scheduler clears previous context before running and keeps the same channe
         handleMessage: async (
           _adapter: string,
           channelId: string,
+          _text: string,
+          onEvent: (event: { type: string }) => void,
         ) => {
           calls.push({ type: "message", channelId });
-          return { errorMessage: undefined };
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
