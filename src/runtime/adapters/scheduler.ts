@@ -29,7 +29,7 @@ const INVALID_JOB_ID_CHARS = /[\\/\r\n]/;
 
 interface ManagedJob {
   config: ScheduledJobConfig;
-  /** null when the job is one-time or disabled (no cron task created) */
+  /** null for manual, disabled or draft jobs */
   task: ReturnType<typeof cron.schedule> | null;
   lastRunAt?: string;
   lastResult?: string;
@@ -106,6 +106,9 @@ export class SchedulerAdapter implements PlatformAdapter {
   ) => Promise<void> = async () => {};
   private jobs = new Map<string, ManagedJob>();
 
+  // Draft and installed runtimes can coexist. Only the installed app owns the timer.
+  constructor(private readonly isDraft = false) {}
+
   async start(ctx: AdapterContext): Promise<void> {
     this.agent = ctx.agent;
     this.rootDir = ctx.rootDir;
@@ -122,6 +125,8 @@ export class SchedulerAdapter implements PlatformAdapter {
     let oneTimeCount = 0;
     for (const jc of jobConfigs) {
       const result = this.registerJob(jc);
+      // A draft edit persists the whole map. Never expose a partial list to the builder.
+      if (this.isDraft && !result.registered) throw new Error(result.message);
       if (result.registered) {
         if (!isRecurringJob(jc)) {
           oneTimeCount++;
@@ -134,7 +139,8 @@ export class SchedulerAdapter implements PlatformAdapter {
     }
 
     const parts: string[] = [];
-    if (scheduledCount > 0) parts.push(`${scheduledCount} active`);
+    if (scheduledCount > 0)
+      parts.push(`${scheduledCount} ${this.isDraft ? "draft" : "active"}`);
     if (disabledCount > 0) parts.push(`${disabledCount} disabled`);
     if (oneTimeCount > 0) parts.push(`${oneTimeCount} one-time`);
     if (parts.length > 0) {
@@ -185,14 +191,14 @@ export class SchedulerAdapter implements PlatformAdapter {
 
     // Create cron task only for recurring enabled jobs
     let task: ReturnType<typeof cron.schedule> | null = null;
-    if (normalizedCron && normalizedConfig.enabled !== false) {
+    if (normalizedCron && normalizedConfig.enabled !== false && !this.isDraft) {
       task = this.createCronTask(normalizedConfig);
       console.log(
         `[Scheduler] Job "${normalizedConfig.name}" scheduled: ${normalizedCron}${normalizedConfig.timezone ? ` (${normalizedConfig.timezone})` : ""}`,
       );
     } else if (normalizedCron) {
       console.log(
-        `[Scheduler] Job "${normalizedConfig.name}" registered (disabled)`,
+        `[Scheduler] Job "${normalizedConfig.name}" registered (${this.isDraft ? "draft" : "disabled"})`,
       );
     } else {
       console.log(
@@ -374,7 +380,9 @@ export class SchedulerAdapter implements PlatformAdapter {
       success: true,
       message: recurring
         ? enabled
-          ? `Job "${jobConfig.name}" created and scheduled.`
+          ? this.isDraft
+            ? `Job "${jobConfig.name}" saved with a schedule for the installed app.`
+            : `Job "${jobConfig.name}" created and scheduled.`
           : `Job "${jobConfig.name}" created (disabled).`
         : `Job "${jobConfig.name}" created as a one-time task.`,
     };
@@ -448,7 +456,7 @@ export class SchedulerAdapter implements PlatformAdapter {
 
     job.config.enabled = enabled;
 
-    if (enabled && !job.task) {
+    if (enabled && !job.task && !this.isDraft) {
       // Create a new cron task for a previously disabled job
       job.task = this.createCronTask(job.config);
     } else if (enabled && job.task) {

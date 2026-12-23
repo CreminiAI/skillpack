@@ -18,7 +18,7 @@ function textResponse(
   res: ServerResponse,
   text: string,
   end = true,
-  tool = false,
+  tool?: { name: string; arguments: string },
 ) {
   const message = {
     type: "message",
@@ -30,8 +30,7 @@ function textResponse(
     type: "function_call",
     id: "fc_fixture",
     call_id: "call_fixture",
-    name: "fixture_echo",
-    arguments: '{"value":"test"}',
+    ...tool,
   };
   const frame = (type: string, fields: object) =>
     res.write(
@@ -67,6 +66,7 @@ async function embedded(
   respond: (req: IncomingMessage, res: ServerResponse, index: number) => void,
   modelId = "gpt-5.6-sol",
   provider = "openai",
+  initialJobs?: string,
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "skillpack-pi-fixture-"));
   const requests: Array<{
@@ -89,6 +89,7 @@ async function embedded(
   const address = server.address();
   assert.ok(address && typeof address !== "string");
 
+  if (initialJobs) fs.writeFileSync(path.join(root, "job.json"), initialJobs);
   const configPath = path.join(root, "data", "config.json");
   const pi = path.join(root, "pi");
   const globalMarker = path.join(root, "global-extension-loaded");
@@ -263,7 +264,9 @@ test(
           res,
           index === 2 ? "Checked. " : index === 3 ? "STALE-" : "VALID",
           index !== 3,
-          index === 2,
+          index === 2
+            ? { name: "fixture_echo", arguments: '{"value":"test"}' }
+            : undefined,
         );
         res.end();
       }
@@ -466,3 +469,69 @@ for (const stage of ["headers", "stream", "backoff"] as const) {
     },
   );
 }
+
+test(
+  "repeated identical schedule failures end the tool loop only for that run",
+  { timeout: 20_000 },
+  async (t) => {
+    const invalid = {
+      name: "manage_scheduled_task",
+      arguments: JSON.stringify({
+        action: "update",
+        id: "missing",
+        name: "Daily",
+      }),
+    };
+    const fixture = await embedded(t, (req, res, index) => {
+      const first = req.headers["x-frevana-agent-run-id"] === "repeat";
+      textResponse(
+        res,
+        "Check",
+        true,
+        (first ? index <= 5 : index === 4) ? invalid : undefined,
+      );
+      res.end();
+    });
+    await fixture.send("web", "repeat");
+    assert.equal(fixture.requests.length, 3);
+    await fixture.send("web", "next");
+    assert.equal(fixture.requests.length, 5);
+    const results = fixture.events.filter(
+      ({ event }) => event.type === "tool_end",
+    );
+    assert.equal(results.length, 4);
+    assert.ok(
+      results.every(({ event }) => event.type === "tool_end" && event.isError),
+    );
+  },
+);
+
+test(
+  "an unavailable Scheduler cannot overwrite a broken job file through add",
+  { timeout: 20_000 },
+  async (t) => {
+    const add = {
+      name: "manage_scheduled_task",
+      arguments: JSON.stringify({ action: "add", name: "Review", prompt: "Review copy" }),
+    };
+    const fixture = await embedded(
+      t,
+      (_req, res, index) => {
+        textResponse(res, "Check", true, index === 1 ? add : undefined);
+        res.end();
+      },
+      undefined,
+      undefined,
+      "{broken",
+    );
+    await fixture.send("web", "broken-jobs");
+    assert.equal(
+      fs.readFileSync(path.join(fixture.root, "job.json"), "utf8"),
+      "{broken",
+    );
+    assert.match(
+      JSON.stringify(fixture.requests[1].body.input),
+      /Scheduler is not available/,
+    );
+  },
+);

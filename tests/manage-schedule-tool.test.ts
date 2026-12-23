@@ -8,6 +8,7 @@ test("manage_scheduled_task can create a scheduled job from web chat", async () 
   const tool = createManageScheduleTool(
     {
       current: {
+        listJobs: () => [capturedJob],
         addJob(job: unknown) {
           capturedJob = job;
           return { success: true, message: "created" };
@@ -33,7 +34,10 @@ test("manage_scheduled_task can create a scheduled job from web chat", async () 
   );
 
   assert.equal(result.content[0]?.type, "text");
-  assert.equal((result.content[0] as any)?.text, "created");
+  assert.equal(
+    JSON.parse((result.content[0] as any).text).job.id,
+    capturedJob.id,
+  );
   assert.deepEqual(capturedJob, {
     id: "generated-job-id",
     name: "daily-brief",
@@ -53,6 +57,7 @@ test("manage_scheduled_task can create a one-time job with an empty cron", async
   const tool = createManageScheduleTool(
     {
       current: {
+        listJobs: () => [capturedJob],
         addJob(job: unknown) {
           capturedJob = job;
           return { success: true, message: "created" };
@@ -78,7 +83,10 @@ test("manage_scheduled_task can create a one-time job with an empty cron", async
   );
 
   assert.equal(result.content[0]?.type, "text");
-  assert.equal((result.content[0] as any)?.text, "created");
+  assert.equal(
+    JSON.parse((result.content[0] as any).text).job.id,
+    capturedJob.id,
+  );
   assert.deepEqual(capturedJob, {
     id: "generated-one-time-job-id",
     name: "one-time-brief",
@@ -121,6 +129,7 @@ test("manage_scheduled_task requires notify override fields as a pair", async ()
   );
 
   assert.equal(result.content[0]?.type, "text");
+  assert.equal(result.isError, true);
   assert.match(
     (result.content[0] as any)?.text,
     /'notifyAdapter' and 'notifyChannelId' must be provided together/,
@@ -132,6 +141,7 @@ test("manage_scheduled_task can use the current feishu chat as default notify ta
   const tool = createManageScheduleTool(
     {
       current: {
+        listJobs: () => [capturedJob],
         addJob(job: unknown) {
           capturedJob = job;
           return { success: true, message: "created" };
@@ -157,7 +167,10 @@ test("manage_scheduled_task can use the current feishu chat as default notify ta
   );
 
   assert.equal(result.content[0]?.type, "text");
-  assert.equal((result.content[0] as any)?.text, "created");
+  assert.equal(
+    JSON.parse((result.content[0] as any).text).job.id,
+    capturedJob.id,
+  );
   assert.deepEqual(capturedJob, {
     id: "generated-feishu-job-id",
     name: "feishu-daily-brief",

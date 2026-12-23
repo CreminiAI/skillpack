@@ -286,12 +286,13 @@ export async function startServer(options: ServerOptions): Promise<void> {
   };
 
   // Scheduler adapter (starts AFTER all IM adapters and loads job.json)
-  let schedulerAdapter: import("./adapters/scheduler.js").SchedulerAdapter | null = null;
-
   // Always import scheduler so that the Agent tool can manage jobs dynamically
   try {
     const { SchedulerAdapter } = await import("./adapters/scheduler.js");
-    schedulerAdapter = new SchedulerAdapter();
+    const isDraft =
+      runtimeMode === "embedded" &&
+      process.env.FREVANA_AGENT_APP_INSTANCE_ID?.startsWith("vibe-") === true;
+    const schedulerAdapter = new SchedulerAdapter(isDraft);
     await schedulerAdapter.start({
       agent,
       server,
@@ -304,13 +305,10 @@ export async function startServer(options: ServerOptions): Promise<void> {
     });
     adapters.push(schedulerAdapter);
     adapterMap.set(schedulerAdapter.name, schedulerAdapter);
+    // A failed load leaves an empty map. Exposing it would overwrite the original jobs on add.
+    agent.setScheduler(schedulerAdapter);
   } catch (err) {
     console.error("[Scheduler] Failed to start:", err);
-  }
-
-  // Inject scheduler reference into agent for the manage_scheduled_task tool
-  if (schedulerAdapter) {
-    agent.setScheduler(schedulerAdapter);
   }
 
   lifecycle.registerAdapters(adapters);
