@@ -10,6 +10,13 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createGatewayModel } from "../src/runtime/pi/pi-model-resolver.js";
+import {
+  buildTruncationGuidance,
+  collapseTruncatedAssistantContent,
+  formatTruncationErrorMessage,
+  isContextExhausted,
+  TruncationGuardState,
+} from "../src/runtime/pi/pi-truncation-guard.js";
 import { sanitizeSystemPromptOptions } from "../src/runtime/pi/pi-prompt-builder.js";
 import { RunHandle, runPiTurn, sanitizeRequestHeaders } from "../src/runtime/pi/pi-turn-runner.js";
 
@@ -169,8 +176,77 @@ test("gateway bounds catalog output and keeps protocol-specific mappings isolate
     supportsStrictMode: false,
     supportsAdditionalTools: false,
     supportsToolSearch: false,
+    supportsMaxOutputTokens: false,
   });
   assert.equal("headers" in model, false);
+});
+
+test("truncation guard collapses oversized tool arguments while preserving metadata", () => {
+  const hugeContent = "<div>hello</div>".repeat(300);
+  const { changed, content } = collapseTruncatedAssistantContent([
+    {
+      type: "toolCall",
+      id: "call_1",
+      name: "write",
+      arguments: { path: "../../../app.html", content: hugeContent },
+    },
+  ]);
+  assert.equal(changed, true);
+  assert.equal(content.length, 1);
+  assert.equal(content[0].type, "toolCall");
+  if (content[0].type === "toolCall") {
+    assert.equal(content[0].id, "call_1");
+    assert.equal(content[0].name, "write");
+    assert.equal(content[0].arguments.path, "../../../app.html");
+    assert.equal(content[0].arguments._truncated, true);
+    assert.equal("content" in content[0].arguments, false);
+  }
+});
+
+test("truncation guard tailors downgrade guidance by truncated tool name", () => {
+  const writeGuidance = buildTruncationGuidance([
+    { type: "toolCall", id: "c1", name: "write", arguments: {} },
+  ]);
+  assert.match(writeGuidance, /skeleton/i);
+  assert.match(writeGuidance, /edit/i);
+
+  const bashGuidance = buildTruncationGuidance([
+    { type: "toolCall", id: "c2", name: "bash", arguments: {} },
+  ]);
+  assert.doesNotMatch(bashGuidance, /save_app_html/);
+  assert.match(bashGuidance, /bash/);
+  assert.match(bashGuidance, /smaller/i);
+});
+
+test("truncation guard detects context exhaustion including cached input tokens", () => {
+  const message = {
+    role: "assistant",
+    content: [],
+    api: "openai-responses",
+    provider: "openai",
+    model: "gpt-5.6-sol",
+    usage: {
+      input: 10_000,
+      output: 2_000,
+      cacheRead: 240_000,
+      cacheWrite: 0,
+      totalTokens: 252_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "length",
+    timestamp: Date.now(),
+  } as any;
+  assert.equal(isContextExhausted(message, 272_000), true);
+  assert.equal(isContextExhausted(message, 1_000_000), false);
+
+  const guard = new TruncationGuardState();
+  assert.match(formatTruncationErrorMessage(guard), /output token limit/i);
+  guard.consecutiveTruncations = 2;
+  guard.tripped = true;
+  guard.tripReason = "consecutive_limit";
+  assert.match(formatTruncationErrorMessage(guard), /2 times/i);
+  guard.tripReason = "context_exhausted";
+  assert.match(formatTruncationErrorMessage(guard), /context window/i);
 });
 
 test("system prompt overrides preserve existing behavior without Frevana prompts", () => {

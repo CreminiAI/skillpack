@@ -37,7 +37,11 @@ export function createGatewayModel(
       ...(sameProtocol ? catalogModel.compat : undefined),
       supportsStrictMode: false,
       ...(api === "openai-responses"
-        ? { supportsAdditionalTools: false, supportsToolSearch: false }
+        ? {
+            supportsAdditionalTools: false,
+            supportsToolSearch: false,
+            supportsMaxOutputTokens: false,
+          }
         : {}),
     },
   };

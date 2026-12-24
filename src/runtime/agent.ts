@@ -16,6 +16,7 @@ import { packageRoot } from "../shared/package-paths.js";
 import { PiRuntimeManager } from "./pi/pi-runtime-manager.js";
 import { continueChannelSession } from "./pi/pi-session-reader.js";
 import { RunHandle, runExtension, runPiTurn, sanitizeRequestHeaders } from "./pi/pi-turn-runner.js";
+import { installTruncationFinishTurnGuard } from "./pi/pi-truncation-guard.js";
 import { resolveAgentDirectories } from "./workspace.js";
 
 import {
@@ -465,6 +466,7 @@ export class PackAgent implements IPackAgent {
       session.dispose();
       run.signal.throwIfAborted();
     }
+    installTruncationFinishTurnGuard(session, () => runRef.current);
     return { session, runRef, fileOutputCallbackRef, delegatedToolRunContextRef };
   }
 

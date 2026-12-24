@@ -14,6 +14,84 @@ import { fileURLToPath } from "node:url";
 import { ConfigFileStore } from "../src/runtime/config/config-file-store.js";
 import type { AgentEvent } from "../src/runtime/adapters/types.js";
 
+function incompleteResponse(
+  res: ServerResponse,
+  options: {
+    text?: string;
+    tool?: { id?: string; call_id?: string; name: string; arguments: string };
+    inputTokens?: number;
+    cachedTokens?: number;
+    outputTokens?: number;
+  } = {},
+) {
+  const frame = (type: string, fields: object) =>
+    res.write(
+      `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`,
+    );
+  const output: any[] = [];
+  let outputIndex = 0;
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  if (options.text !== undefined) {
+    const message = {
+      type: "message",
+      id: "msg_incomplete",
+      role: "assistant",
+      content: [{ type: "output_text", text: options.text }],
+    };
+    frame("response.output_item.added", {
+      output_index: outputIndex,
+      item: { ...message, content: [] },
+    });
+    frame("response.output_text.delta", {
+      output_index: outputIndex,
+      delta: options.text,
+    });
+    frame("response.output_item.done", {
+      output_index: outputIndex,
+      item: message,
+    });
+    output.push(message);
+    outputIndex += 1;
+  }
+  if (options.tool) {
+    const call = {
+      type: "function_call",
+      id: options.tool.id ?? "fc_incomplete",
+      call_id: options.tool.call_id ?? "call_incomplete",
+      name: options.tool.name,
+      arguments: options.tool.arguments,
+    };
+    frame("response.output_item.added", {
+      output_index: outputIndex,
+      item: { ...call, arguments: "" },
+    });
+    frame("response.function_call_arguments.delta", {
+      output_index: outputIndex,
+      delta: options.tool.arguments,
+    });
+    frame("response.output_item.done", {
+      output_index: outputIndex,
+      item: call,
+    });
+    output.push(call);
+  }
+  frame("response.incomplete", {
+    response: {
+      id: "resp_incomplete",
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output,
+      usage: {
+        input_tokens: options.inputTokens ?? 500,
+        input_tokens_details: { cached_tokens: options.cachedTokens ?? 0 },
+        output_tokens: options.outputTokens ?? 16_384,
+        total_tokens:
+          (options.inputTokens ?? 500) + (options.outputTokens ?? 16_384),
+      },
+    },
+  });
+}
+
 function textResponse(
   res: ServerResponse,
   text: string,
@@ -287,7 +365,7 @@ test(
       assert.equal(headers["x-frevana-agent-run-id"], "retry-run");
       assert.ok(headers["session-id"] || headers["x-session-id"]);
       assert.equal(body.model, "gpt-5.6-sol");
-      assert.equal(body.max_output_tokens, 16_384);
+      assert.equal("max_output_tokens" in body, false);
       assert.equal(body.reasoning?.effort, "medium");
       assert.ok(
         body.tools.some(
@@ -399,7 +477,7 @@ for (const [provider, modelId, affinityHeader] of [
     assert.equal((await fixture.send("web", "gateway-probe")).text, "OK");
     const [{ body, headers }] = fixture.requests;
     assert.equal(body.model, modelId);
-    assert.equal(body.max_output_tokens, 16_384);
+    assert.equal("max_output_tokens" in body, false);
     assert.equal(body.reasoning?.effort, "medium");
     assert.ok(headers[affinityHeader]);
     assert.equal(headers["x-frevana-agent-run-id"], "gateway-probe");
@@ -533,5 +611,127 @@ test(
       JSON.stringify(fixture.requests[1].body.input),
       /Scheduler is not available/,
     );
+  },
+);
+
+test(
+  "first write truncation collapses oversized payload, injects incremental guidance, and recovers cleanly",
+  { timeout: 20_000 },
+  async (t) => {
+    const hugeMarker = "HUGE_PAYLOAD_CHUNK_".repeat(200);
+    const fixture = await embedded(t, (_req, res, index) => {
+      if (index === 1) {
+        incompleteResponse(res, {
+          tool: {
+            id: "fc_write_1",
+            call_id: "call_write_1",
+            name: "write",
+            arguments: JSON.stringify({
+              path: "draft.html",
+              content: hugeMarker,
+            }),
+          },
+        });
+      } else {
+        textResponse(res, "Recovered incrementally.");
+      }
+      res.end();
+    });
+    const result = await fixture.send("web", "truncation-recover");
+    assert.equal(result.stopReason, "stop");
+    assert.equal(result.errorMessage, undefined);
+    assert.equal(result.text, "Recovered incrementally.");
+    assert.equal(fixture.requests.length, 2);
+
+    const secondInput = JSON.stringify(fixture.requests[1].body.input);
+    assert.equal(secondInput.includes(hugeMarker), false);
+    assert.match(secondInput, /_truncated/);
+    assert.match(secondInput, /draft\.html/);
+    assert.match(secondInput, /incremental writing/i);
+    assert.match(secondInput, /`edit`/);
+
+    const history = await fixture.request("get_messages", { channelId: "web" });
+    assert.equal(
+      JSON.stringify(history).includes("incremental writing"),
+      false,
+    );
+  },
+);
+
+test(
+  "two consecutive tool truncations trip the circuit breaker without marking aborted",
+  { timeout: 20_000 },
+  async (t) => {
+    const fixture = await embedded(t, (_req, res, index) => {
+      incompleteResponse(res, {
+        tool: {
+          id: `fc_write_${index}`,
+          call_id: `call_write_${index}`,
+          name: "write",
+          arguments: JSON.stringify({
+            path: "app.html",
+            content: "x".repeat(3_000),
+          }),
+        },
+      });
+      res.end();
+    });
+    const result = await fixture.send("web", "truncation-circuit-breaker");
+    assert.equal(fixture.requests.length, 2);
+    assert.equal(result.stopReason, "length");
+    assert.match(result.errorMessage ?? "", /2 times in a row/i);
+    const endEvents = fixture.events.filter(
+      ({ event }) => event.type === "agent_end",
+    );
+    assert.equal(endEvents.length, 1);
+    assert.deepEqual(endEvents[0].event, { type: "agent_end", failed: true });
+  },
+);
+
+test(
+  "truncation near the context window limit trips immediately without retrying",
+  { timeout: 20_000 },
+  async (t) => {
+    const fixture = await embedded(t, (_req, res) => {
+      incompleteResponse(res, {
+        tool: {
+          id: "fc_ctx_1",
+          call_id: "call_ctx_1",
+          name: "fixture_echo",
+          arguments: JSON.stringify({ value: "y".repeat(3_000) }),
+        },
+        inputTokens: 250_000,
+        cachedTokens: 200_000,
+        outputTokens: 4_000,
+      });
+      res.end();
+    });
+    const result = await fixture.send("web", "truncation-context-limit");
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(result.stopReason, "length");
+    assert.match(result.errorMessage ?? "", /context window/i);
+  },
+);
+
+test(
+  "pure text truncation surfaces an explicit error while preserving partial text",
+  { timeout: 20_000 },
+  async (t) => {
+    const fixture = await embedded(t, (_req, res) => {
+      incompleteResponse(res, {
+        text: "Partial answer before limit",
+      });
+      res.end();
+    });
+    const result = await fixture.send("web", "truncation-text");
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(result.stopReason, "length");
+    assert.equal(result.text, "Partial answer before limit");
+    assert.match(result.errorMessage ?? "", /truncated/i);
+    const endEvents = fixture.events.filter(
+      ({ event }) => event.type === "agent_end",
+    );
+    assert.equal(endEvents.length, 1);
+    assert.deepEqual(endEvents[0].event, { type: "agent_end", failed: true });
   },
 );

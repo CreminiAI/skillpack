@@ -8,6 +8,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentEvent, HandleResult } from "../adapters/types.js";
 import { sanitizeSystemPromptOptions } from "./pi-prompt-builder.js";
+import {
+  formatTruncationErrorMessage,
+  handleTruncationTurnEnd,
+  TruncationGuardState,
+} from "./pi-truncation-guard.js";
 
 const ABORT_SETTLE_TIMEOUT_MS = 1_500;
 const FORBIDDEN_REQUEST_HEADERS = new Set([
@@ -56,6 +61,7 @@ export class RunHandle {
   private sealed = false;
   private cancellation?: Promise<void>;
   readonly signal = this.controller.signal;
+  readonly truncationGuard = new TruncationGuardState();
   headers: Record<string, string> = {};
 
   constructor(
@@ -138,6 +144,15 @@ export function runExtension(
       const run = activeRun();
       if (run?.signal.aborted) ctx.abort();
       else if (run) Object.assign(headers, run.headers);
+    });
+    pi.on("turn_end", (event, ctx) => {
+      const run = activeRun();
+      if (!run || run.signal.aborted) return;
+      return handleTruncationTurnEnd(
+        event,
+        run.truncationGuard,
+        ctx.model?.contextWindow,
+      );
     });
   };
 }
@@ -256,6 +271,13 @@ export async function runPiTurn(
         stopReason,
         finalText,
         errorMessage: lastAssistant?.errorMessage || "Model request failed.",
+      };
+    }
+    if (stopReason === "length" || run.truncationGuard.tripped) {
+      return {
+        stopReason: "length",
+        finalText,
+        errorMessage: formatTruncationErrorMessage(run.truncationGuard),
       };
     }
     if (
