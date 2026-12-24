@@ -3,15 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  AgentSessionEvent,
+  NormalizedBuildSystemPromptOptions,
+} from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { createGatewayModel } from "../src/runtime/pi/pi-model-resolver.js";
+import { sanitizeSystemPromptOptions } from "../src/runtime/pi/pi-prompt-builder.js";
 import { RunHandle, runPiTurn, sanitizeRequestHeaders } from "../src/runtime/pi/pi-turn-runner.js";
 
 import {
   PackAgent,
   buildActiveToolNames,
   buildSystemPromptOverrides,
+  isBuiltinSkillCreatorDisabled,
   readAdditionalSkillPaths,
   readFrevanaSystemPrompts,
 } from "../src/runtime/agent.js";
@@ -253,5 +259,76 @@ test("active tool allowlist includes SDK custom tools", () => {
       { name: undefined },
     ]),
     ["read", "bash", "edit", "write", "send_file", "save_artifacts"],
+  );
+});
+
+test("sanitizeSystemPromptOptions puts stable tools/rules before cwd and appends runtime_facts at the tail for Prompt Cache reuse", async () => {
+  const { buildSystemPrompt } = await import(
+    "../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js"
+  );
+  const makeOptions = (cwd: string): NormalizedBuildSystemPromptOptions => ({
+    customPrompt: undefined,
+    forceSystemPrompt: undefined,
+    selectedTools: ["read", "bash", "write", "save_app_html"],
+    hiddenTools: [],
+    toolSnippets: {
+      read: "Read files",
+      bash: "Run commands",
+      write: "Write files",
+      save_app_html: "Save app.html",
+    },
+    toolGuidelines: {
+      save_app_html: ["Call save_app_html once.", "Call save_app_html once."],
+    },
+    promptGuidelines: [],
+    appendSystemPrompt: "# Host Contract\nBuild cleanly.",
+    sections: {},
+    model: undefined,
+    cwd,
+    contextFiles: [],
+    skills: [],
+  });
+
+  const optA = makeOptions("/tmp/vibe-aaa/data/workspaces/web");
+  const optB = makeOptions("/tmp/vibe-bbb/data/workspaces/web");
+  sanitizeSystemPromptOptions(optA, { SKILLPACK_RUNTIME_FACTS: "# Project Runtime Facts\n- exists: false" });
+  sanitizeSystemPromptOptions(optB, { SKILLPACK_RUNTIME_FACTS: "# Project Runtime Facts\n- exists: true" });
+
+  assert.equal(optA.forceSystemPrompt, undefined);
+  assert.equal(optA.sections.docs, undefined);
+  assert.equal(optA.sections.tools, undefined);
+  assert.equal(optA.sections.rules, undefined);
+  assert.ok(optA.customPrompt?.includes("SkillPack"));
+  assert.ok(optA.customPrompt?.includes("- save_app_html: Save app.html"));
+  assert.ok(optA.customPrompt?.includes("- Call save_app_html once."));
+  assert.equal(
+    optA.customPrompt?.split("Call save_app_html once.").length,
+    2,
+    "duplicate tool guidelines should be deduplicated",
+  );
+
+  const renderedA = buildSystemPrompt(optA);
+  const renderedB = buildSystemPrompt(optB);
+  const cwdIdxA = renderedA.indexOf("<cwd>");
+  const cwdIdxB = renderedB.indexOf("<cwd>");
+  assert.ok(cwdIdxA > 0 && cwdIdxA === cwdIdxB);
+  // Every byte before <cwd> (preamble + tools + rules + addendum + skills + model) must match across sessions.
+  assert.equal(renderedA.slice(0, cwdIdxA), renderedB.slice(0, cwdIdxB));
+  // <tools> and <rules> must appear before <cwd>; <runtime_facts> must appear after <cwd>.
+  assert.ok(renderedA.indexOf("<tools>") < cwdIdxA);
+  assert.ok(renderedA.indexOf("<rules>") < cwdIdxA);
+  assert.ok(renderedA.indexOf("<runtime_facts>") > cwdIdxA);
+  assert.equal(renderedA.includes("<docs>"), false);
+});
+
+test("isBuiltinSkillCreatorDisabled reads SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR", () => {
+  assert.equal(isBuiltinSkillCreatorDisabled({}), false);
+  assert.equal(
+    isBuiltinSkillCreatorDisabled({ SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR: "0" }),
+    false,
+  );
+  assert.equal(
+    isBuiltinSkillCreatorDisabled({ SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR: "1" }),
+    true,
   );
 });

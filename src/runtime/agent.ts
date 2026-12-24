@@ -63,7 +63,14 @@ const PACK_SOUL_FILE = "SOUL.md";
 const BUILTIN_TOOL_NAMES = ["read", "bash", "edit", "write"];
 const FREVANA_SYSTEM_PROMPTS_ENV = "FREVANA_SYSTEM_PROMPTS";
 const SKILLPACK_ADDITIONAL_SKILL_PATHS_ENV = "SKILLPACK_ADDITIONAL_SKILL_PATHS";
+const SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR_ENV = "SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR";
 const SKILLPACK_HTTP_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+export function isBuiltinSkillCreatorDisabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env[SKILLPACK_DISABLE_BUILTIN_SKILL_CREATOR_ENV]?.trim() === "1";
+}
 export function readFrevanaSystemPrompts(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
@@ -395,7 +402,9 @@ export class PackAgent implements IPackAgent {
     });
 
     const skillsPath = path.resolve(rootDir, "skills");
-    const materialized = materializeBuiltinSkillCreator(rootDir, skillsPath);
+    const materialized = isBuiltinSkillCreatorDisabled()
+      ? null
+      : materializeBuiltinSkillCreator(rootDir, skillsPath);
     const runRef: ChannelSession["runRef"] = { current: null };
     const resourceLoader = new DefaultResourceLoader({
       cwd: rootDir,

@@ -7,6 +7,7 @@ import type {
   PromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentEvent, HandleResult } from "../adapters/types.js";
+import { sanitizeSystemPromptOptions } from "./pi-prompt-builder.js";
 
 const ABORT_SETTLE_TIMEOUT_MS = 1_500;
 const FORBIDDEN_REQUEST_HEADERS = new Set([
@@ -125,9 +126,13 @@ export function runExtension(
   activeRun: () => RunHandle | null,
 ): ExtensionFactory {
   return (pi) => {
-    pi.on("before_agent_start", (_event, ctx) => {
+    pi.on("before_agent_start", (event, ctx) => {
       // Pi catches extension exceptions. Its abort guard runs before provider dispatch.
-      if (activeRun()?.signal.aborted) ctx.abort();
+      if (activeRun()?.signal.aborted) {
+        ctx.abort();
+        return;
+      }
+      sanitizeSystemPromptOptions(event.systemPromptOptions);
     });
     pi.on("before_provider_headers", ({ headers }, ctx) => {
       const run = activeRun();
