@@ -198,7 +198,7 @@ test("FeishuAdapter downloads inbound images for the agent", async () => {
       ) => {
         handled = { platform, channelId, text, attachments };
         onEvent({ type: "text_delta", delta: "image received" });
-        return { stopReason: "completed" };
+        return { stopReason: "completed", finalText: "image received" };
       },
       handleCommand: async () => ({ success: true }),
       abort: () => {},
@@ -207,7 +207,9 @@ test("FeishuAdapter downloads inbound images for the agent", async () => {
       listSessions: () => [],
       restoreSession: async () => {},
       getActiveChannelIds: () => [],
-      getAuthStorage: () => null,
+      hasAuth: async () => true,
+      login: async () => {},
+      logout: async () => {},
       updateAuth: () => {},
     };
 
@@ -313,7 +315,7 @@ test("FeishuAdapter downloads inbound files for the agent", async () => {
         attachments?: any[],
       ) => {
         handled = { platform, channelId, text, attachments };
-        return { stopReason: "completed" };
+        return { stopReason: "completed", finalText: "" };
       },
       handleCommand: async () => ({ success: true }),
       abort: () => {},
@@ -322,7 +324,9 @@ test("FeishuAdapter downloads inbound files for the agent", async () => {
       listSessions: () => [],
       restoreSession: async () => {},
       getActiveChannelIds: () => [],
-      getAuthStorage: () => null,
+      hasAuth: async () => true,
+      login: async () => {},
+      logout: async () => {},
       updateAuth: () => {},
     };
 
@@ -409,7 +413,7 @@ test("FeishuAdapter replies when inbound attachment download fails", async () =>
     (adapter as any).agent = {
       handleMessage: async () => {
         handled = true;
-        return { stopReason: "completed" };
+        return { stopReason: "completed", finalText: "" };
       },
       handleCommand: async () => ({ success: true }),
       abort: () => {},
@@ -418,7 +422,9 @@ test("FeishuAdapter replies when inbound attachment download fails", async () =>
       listSessions: () => [],
       restoreSession: async () => {},
       getActiveChannelIds: () => [],
-      getAuthStorage: () => null,
+      hasAuth: async () => true,
+      login: async () => {},
+      logout: async () => {},
       updateAuth: () => {},
     };
 
@@ -497,7 +503,7 @@ test("FeishuAdapter adds an ack reaction and sends generated files", async () =>
           filename: "report.txt",
           caption: "Generated report",
         });
-        return { stopReason: "completed" };
+        return { stopReason: "completed", finalText: "" };
       },
       handleCommand: async () => ({ success: true }),
       abort: () => {},
@@ -506,7 +512,9 @@ test("FeishuAdapter adds an ack reaction and sends generated files", async () =>
       listSessions: () => [],
       restoreSession: async () => {},
       getActiveChannelIds: () => [],
-      getAuthStorage: () => null,
+      hasAuth: async () => true,
+      login: async () => {},
+      logout: async () => {},
       updateAuth: () => {},
     };
 
@@ -592,7 +600,7 @@ test("FeishuAdapter sends generated images as image messages", async () => {
           filename: "chart.png",
           caption: "Generated chart",
         });
-        return { stopReason: "completed" };
+        return { stopReason: "completed", finalText: "" };
       },
       handleCommand: async () => ({ success: true }),
       abort: () => {},
@@ -601,7 +609,9 @@ test("FeishuAdapter sends generated images as image messages", async () => {
       listSessions: () => [],
       restoreSession: async () => {},
       getActiveChannelIds: () => [],
-      getAuthStorage: () => null,
+      hasAuth: async () => true,
+      login: async () => {},
+      logout: async () => {},
       updateAuth: () => {},
     };
 

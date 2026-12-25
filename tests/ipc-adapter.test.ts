@@ -44,7 +44,7 @@ test("ipc send_message handles slash commands before prompting the agent", async
       },
       handleMessage: async () => {
         calls.push("message");
-        return { stopReason: "done" };
+        return { stopReason: "done", finalText: "Answer" };
       },
     };
     (adapter as any).conversationService = {};
@@ -98,7 +98,7 @@ test("ipc send_message forwards validated attachments to the agent", async () =>
           attachments: unknown,
         ) => {
           calls.push({ platform, channelId, text, attachments });
-          return { stopReason: "done" };
+          return { stopReason: "done", finalText: "Answer" };
         },
       };
       (adapter as any).conversationService = {};
@@ -144,12 +144,9 @@ test("ipc abort_run aborts the requested agent channel", async () => {
     const adapter = new IpcAdapter();
 
     (adapter as any).agent = {
-      isRunning: (channelId: string) => {
-        calls.push(`isRunning:${channelId}`);
-        return true;
-      },
-      abort: (channelId: string) => {
+      abort: async (channelId: string) => {
         calls.push(`abort:${channelId}`);
+        return true;
       },
     };
     (adapter as any).conversationService = {};
@@ -160,7 +157,7 @@ test("ipc abort_run aborts the requested agent channel", async () => {
       channelId: "web",
     });
 
-    assert.deepEqual(calls, ["isRunning:web", "abort:web"]);
+    assert.deepEqual(calls, ["abort:web"]);
     assert.deepEqual(sent, [
       {
         id: "req-abort",

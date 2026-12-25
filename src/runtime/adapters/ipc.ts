@@ -30,8 +30,9 @@ type IpcRequest =
       channelId: string;
       text: string;
       attachments?: ChannelAttachment[];
+      runId?: string;
     }
-  | { id: string; type: "abort_run"; channelId: string }
+  | { id: string; type: "abort_run"; channelId: string; runId?: string }
   | { id: string; type: "command"; command: BotCommand; channelId: string }
   | { id: string; type: "get_config" }
   | { id: string; type: "update_config"; updates: Partial<DataConfig> }
@@ -51,7 +52,7 @@ type IpcRequest =
       jobId: string;
       enabled: boolean;
     }
-  | { id: string; type: "trigger_scheduled_job"; jobId: string }
+  | { id: string; type: "trigger_scheduled_job"; jobId: string; runId?: string }
   | { id: string; type: "remove_scheduled_job"; jobId: string };
 
 const IPC_REQUEST_TYPES = new Set<IpcRequest["type"]>([
@@ -83,6 +84,13 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
   private readonly createdChannels = new Set<string>();
   private messageListener?: (message: unknown) => void;
   private started = false;
+  private configurationReady = Promise.resolve();
+
+  private enqueueConfigUpdate<T>(update: () => Promise<T>): Promise<T> {
+    const result = this.configurationReady.then(update);
+    this.configurationReady = result.then(() => undefined, () => undefined);
+    return result;
+  }
 
   async start(ctx: AdapterContext): Promise<void> {
     // IPC channel only exists when spawned via child_process.fork/spawn with stdio "ipc".
@@ -110,6 +118,7 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
       process.off("message", this.messageListener);
       this.messageListener = undefined;
     }
+    await this.configurationReady;
 
     if (this.started) {
       console.log("[IpcAdapter] Stopped");
@@ -140,11 +149,12 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
     });
   }
 
-  broadcastAgentEvent(channelId: string, event: AgentEvent): void {
+  broadcastAgentEvent(channelId: string, event: AgentEvent, runId?: string): void {
     this.sendIpc({
       type: "agent_event",
       channelId,
       event,
+      ...(runId ? { runId } : {}),
     });
   }
 
@@ -163,6 +173,7 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
       this.replyError(request.id, "IPC adapter is not ready yet");
       return;
     }
+    const agent = this.agent;
 
     try {
       switch (request.type) {
@@ -240,35 +251,30 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
             return;
           }
 
-          let fullText = "";
-
-          const result = await this.agent.handleMessage(
+          const { finalText, ...result } = await agent.handleMessage(
             platform,
             request.channelId,
             request.text,
-            (event) => {
-              if (event.type === "text_delta") {
-                fullText += event.delta;
-              }
-              this.broadcastAgentEvent(request.channelId, event);
-            },
+            (event) => this.broadcastAgentEvent(request.channelId, event, request.runId),
             attachments,
+            { runId: request.runId, configurationReady: this.configurationReady },
           );
 
           if (
-            fullText.trim() &&
+            finalText.trim() &&
+            !result.errorMessage && result.stopReason !== "aborted" &&
             platform !== "web" &&
             platform !== "scheduler"
           ) {
             const adapter = this.adapterMap?.get(platform);
             if (adapter && isMessageSender(adapter)) {
-              await adapter.sendMessage(request.channelId, fullText);
+              await adapter.sendMessage(request.channelId, finalText);
             }
           }
 
           this.reply(request.id, {
             ...result,
-            text: fullText,
+            text: finalText,
           });
           return;
         }
@@ -279,11 +285,10 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
             return;
           }
 
-          const wasRunning = this.agent.isRunning(request.channelId);
-          this.agent.abort(request.channelId);
+          const aborted = await agent.abort(request.channelId, request.runId);
           this.reply(request.id, {
             success: true,
-            aborted: wasRunning,
+            aborted,
           });
           return;
         }
@@ -302,15 +307,18 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
         }
 
         case "get_config": {
+          await this.configurationReady;
           this.reply(request.id, configManager.getConfig());
           return;
         }
 
         case "update_config": {
-          configManager.save(this.rootDir, request.updates || {});
-          const updated = configManager.getConfig();
-          const provider = updated.provider || "openai";
-          this.agent.updateAuth(provider, updated.apiKey);
+          const updated = await this.enqueueConfigUpdate(async () => {
+            await configManager.save(this.rootDir, request.updates || {});
+            const updated = configManager.getConfig();
+            await agent.updateAuth(updated.provider || "openai", updated.apiKey);
+            return updated;
+          });
           this.reply(request.id, updated);
           return;
         }
@@ -328,10 +336,12 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
             return;
           }
           const provider = request.provider.trim();
-          process.env.FREVANA_TOKEN = request.token;
-          process.env.SKILLPACK_API_KEY = request.token;
-          process.env.SKILLPACK_PROVIDER = provider;
-          this.agent.updateAuth(provider, request.token);
+          await this.enqueueConfigUpdate(async () => {
+            await agent.updateAuth(provider, request.token);
+            process.env.FREVANA_TOKEN = request.token;
+            process.env.SKILLPACK_API_KEY = request.token;
+            process.env.SKILLPACK_PROVIDER = provider;
+          });
           this.reply(request.id, { success: true });
           return;
         }
@@ -401,11 +411,10 @@ export class IpcAdapter implements PlatformAdapter, IpcBroadcaster {
             this.replyError(request.id, "Scheduler adapter is not available");
             return;
           }
-          const result = await scheduler.triggerJob(request.jobId);
-          if (!result.success) {
-            this.replyError(request.id, result.message);
-            return;
-          }
+          const result = await scheduler.triggerJob(request.jobId, {
+            runId: request.runId,
+            configurationReady: this.configurationReady,
+          });
           this.reply(request.id, result);
           return;
         }

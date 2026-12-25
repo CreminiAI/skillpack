@@ -123,6 +123,15 @@
           <button id="oauth-login-btn" class="primary-btn oauth-btn">
             Login with ChatGPT
           </button>
+          <div id="oauth-pending" hidden>
+            <a id="oauth-auth-link" target="_blank" rel="noopener noreferrer" hidden>Open authorization page</a>
+            <div id="oauth-manual" hidden>
+              <label for="oauth-code">Paste the redirect URL if the browser cannot return here</label>
+              <input id="oauth-code" type="text" autocomplete="off" />
+              <button id="oauth-submit-code" class="secondary-btn">Submit redirect</button>
+            </div>
+            <button id="oauth-cancel-btn" class="secondary-btn">Cancel login</button>
+          </div>
           <button id="oauth-logout-btn" class="secondary-btn oauth-btn" style="display: none;">
             Logout
           </button>

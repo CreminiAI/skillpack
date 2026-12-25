@@ -1,8 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
-import type { AuthStorageBackend } from "@earendil-works/pi-coding-agent";
-
-type LockResult<T> = { result: T; next?: string };
+import { ConfigFileStore, isConfigObject } from "./config/config-file-store.js";
 
 // ---------------------------------------------------------------------------
 // Provider Metadata
@@ -84,9 +80,10 @@ export interface DataConfig {
     };
     [key: string]: any;
   };
-  /** OAuth credentials managed by AuthStorage (do not edit manually) */
-  _auth?: Record<string, unknown>;
+  [key: string]: unknown;
 }
+
+export type RuntimeMode = "embedded" | "standalone";
 
 export const SKILLPACK_RUNTIME_ENV = {
   apiKey: "SKILLPACK_API_KEY",
@@ -145,59 +142,39 @@ function normalizeFeishuAdapterConfig(
 }
 
 function normalizeDataConfig(value: unknown): DataConfig {
-  if (!value || typeof value !== "object") {
-    return {};
+  if (!isConfigObject(value)) return {};
+  const { _auth, apiKey, provider, baseUrl, modelId, apiProtocol, reasoning, adapters, ...extra } = value;
+  const normalized: DataConfig = {
+    ...extra,
+    apiKey: typeof apiKey === "string" ? apiKey : undefined,
+    provider: typeof provider === "string" ? provider : undefined,
+    baseUrl: typeof baseUrl === "string" ? baseUrl : undefined,
+    modelId: typeof modelId === "string" ? modelId : undefined,
+    apiProtocol: apiProtocol === "openai-responses" || apiProtocol === "openai-completions"
+      ? apiProtocol
+      : undefined,
+    reasoning: typeof reasoning === "boolean" ? reasoning : undefined,
+  };
+  if (isConfigObject(adapters)) {
+    normalized.adapters = { ...adapters };
+    const feishu = normalizeFeishuAdapterConfig(adapters.feishu);
+    if (feishu) normalized.adapters.feishu = feishu;
   }
-
-  const raw = value as Record<string, unknown>;
-  const normalized: DataConfig = {};
-
-  if (typeof raw.apiKey === "string") {
-    normalized.apiKey = raw.apiKey;
-  }
-  if (typeof raw.provider === "string") {
-    normalized.provider = raw.provider;
-  }
-  if (typeof raw.baseUrl === "string") {
-    normalized.baseUrl = raw.baseUrl;
-  }
-  if (typeof raw.modelId === "string") {
-    normalized.modelId = raw.modelId;
-  }
-  if (
-    raw.apiProtocol === "openai-responses" ||
-    raw.apiProtocol === "openai-completions"
-  ) {
-    normalized.apiProtocol = raw.apiProtocol;
-  }
-  if (typeof raw.reasoning === "boolean") {
-    normalized.reasoning = raw.reasoning;
-  }
-  if (raw.adapters && typeof raw.adapters === "object" && !Array.isArray(raw.adapters)) {
-    const rawAdapters = raw.adapters as Record<string, unknown>;
-    const adapters = { ...rawAdapters } as NonNullable<DataConfig["adapters"]>;
-    const feishu = normalizeFeishuAdapterConfig(rawAdapters.feishu);
-    if (feishu) {
-      adapters.feishu = feishu;
-    }
-    normalized.adapters = adapters;
-  }
-  if (raw._auth && typeof raw._auth === "object" && !Array.isArray(raw._auth)) {
-    normalized._auth = raw._auth as Record<string, unknown>;
-  }
-
   return normalized;
 }
 
 export function resolveRuntimeConfig(
   value: unknown,
   env: NodeJS.ProcessEnv = process.env,
+  mode: RuntimeMode = env.SKILLPACK_RUNTIME_MODE === "embedded" ? "embedded" : "standalone",
 ): DataConfig {
   const normalized = normalizeDataConfig(value);
   let { apiKey = "", provider = "openai", baseUrl = "" } = normalized;
   let { apiProtocol, reasoning, modelId } = normalized;
 
-  if (!apiKey) {
+  if (mode === "embedded") {
+    apiKey = env.FREVANA_TOKEN ?? env.SKILLPACK_API_KEY ?? "";
+  } else if (!apiKey && SUPPORTED_PROVIDERS[provider]?.authType !== "oauth") {
     if (env.OPENAI_API_KEY) {
       apiKey = env.OPENAI_API_KEY;
       provider = "openai";
@@ -210,7 +187,7 @@ export function resolveRuntimeConfig(
     }
   }
 
-  if (hasEnvOverride(env, SKILLPACK_RUNTIME_ENV.apiKey)) {
+  if (mode === "standalone" && hasEnvOverride(env, SKILLPACK_RUNTIME_ENV.apiKey)) {
     apiKey = env[SKILLPACK_RUNTIME_ENV.apiKey] ?? "";
   }
 
@@ -261,9 +238,8 @@ export function resolveRuntimeConfig(
 
 export class ConfigManager {
   private static instance: ConfigManager;
-  private configData: DataConfig = {};
   private fileConfigData: DataConfig = {};
-  private configPath: string = "";
+  private mode: RuntimeMode = "standalone";
 
   private constructor() {}
 
@@ -274,158 +250,58 @@ export class ConfigManager {
     return ConfigManager.instance;
   }
 
-  public load(rootDir: string): DataConfig {
-    this.configPath = path.join(rootDir, "data", "config.json");
-    this.configData = {};
+  public load(
+    rootDir: string,
+    mode: RuntimeMode = process.env.SKILLPACK_RUNTIME_MODE === "embedded" ? "embedded" : "standalone",
+  ): DataConfig {
+    this.mode = mode;
     this.fileConfigData = {};
-    if (fs.existsSync(this.configPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(this.configPath, "utf-8")) as unknown;
-        if (
-          parsed &&
-          typeof parsed === "object" &&
-          "scheduledJobs" in (parsed as Record<string, unknown>)
-        ) {
-          console.warn(
-            '  Warning: data/config.json contains deprecated "scheduledJobs". Move them to job.json at the pack root; the old field is ignored.',
-          );
-        }
-        this.fileConfigData = normalizeDataConfig(parsed);
-        console.log("  Loaded config from data/config.json");
-      } catch (err) {
-        console.warn("  Warning: Failed to parse data/config.json:", err);
+    try {
+      const parsed = new ConfigFileStore(rootDir).read();
+      if ("scheduledJobs" in parsed) {
+        console.warn(
+          '  Warning: data/config.json contains deprecated "scheduledJobs". Move them to job.json at the pack root; the old field is ignored.',
+        );
       }
+      this.fileConfigData = normalizeDataConfig(parsed);
+    } catch (err) {
+      console.warn("  Warning: Failed to parse data/config.json:", err);
     }
-    this.configData = resolveRuntimeConfig(this.fileConfigData);
-    return this.configData;
+    return this.getConfig();
   }
 
   public getConfig(): DataConfig {
-    return this.configData;
+    return resolveRuntimeConfig(this.fileConfigData, process.env, this.mode);
   }
 
-  public save(rootDir: string, updates: Partial<DataConfig>): void {
-    const configDir = path.join(rootDir, "data");
-    if (!this.configPath) {
-      this.configPath = path.join(rootDir, "data", "config.json");
-    }
-    if (!fs.existsSync(configDir)) {
-      fs.mkdirSync(configDir, { recursive: true });
-    }
-
-    // Merge configuration
-    if (updates.apiKey !== undefined) this.fileConfigData.apiKey = updates.apiKey;
-    if (updates.provider !== undefined) this.fileConfigData.provider = updates.provider;
-    if (updates.baseUrl !== undefined) {
-      this.fileConfigData.baseUrl = updates.baseUrl?.trim() || undefined;
-    }
-    if (updates.modelId !== undefined) {
-      this.fileConfigData.modelId = updates.modelId?.trim() || undefined;
-    }
-    if (updates.apiProtocol !== undefined) {
-      this.fileConfigData.apiProtocol = updates.apiProtocol || undefined;
-    }
-    if (updates.reasoning !== undefined) {
-      this.fileConfigData.reasoning = updates.reasoning;
-    }
-
-    // Per-adapter key handling: null = delete, object = overwrite
-    if (updates.adapters !== undefined) {
-      const merged: DataConfig["adapters"] = { ...(this.fileConfigData.adapters || {}) };
-      for (const [adapterKey, adapterVal] of Object.entries(updates.adapters)) {
-        if (adapterVal === null || adapterVal === undefined) {
-          delete merged[adapterKey];
-        } else {
-          merged[adapterKey] = adapterVal;
-        }
+  public async save(rootDir: string, updates: Partial<DataConfig>): Promise<void> {
+    const store = new ConfigFileStore(rootDir);
+    await store.modify((config) => {
+      const { _auth, adapters, ...fields } = updates;
+      const normalized = normalizeDataConfig(fields);
+      for (const [key, value] of Object.entries(fields)) {
+        if (value === undefined) continue;
+        const next = normalized[key];
+        Object.defineProperty(config, key, {
+          value: key === "baseUrl" || key === "modelId"
+            ? normalizeOptionalString(typeof next === "string" ? next : undefined)
+            : next,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
-      this.fileConfigData.adapters = merged;
-    }
-
-    if (updates._auth !== undefined) {
-      this.fileConfigData._auth = updates._auth;
-    }
-
-    try {
-      this.fileConfigData = normalizeDataConfig(this.fileConfigData);
-      this.configData = resolveRuntimeConfig(this.fileConfigData);
-      fs.writeFileSync(
-        this.configPath,
-        JSON.stringify(this.fileConfigData, null, 2),
-        "utf-8",
-      );
-    } catch (err) {
-      console.error("Failed to save config:", err);
-    }
+      if (isConfigObject(adapters)) {
+        const current = isConfigObject(config.adapters) ? config.adapters : {};
+        const merged = { ...current, ...adapters };
+        for (const [key, value] of Object.entries(adapters)) {
+          if (value == null) delete merged[key];
+        }
+        config.adapters = merged;
+      }
+    });
+    this.fileConfigData = normalizeDataConfig(store.read());
   }
 }
 
 export const configManager = ConfigManager.getInstance();
-
-// ---------------------------------------------------------------------------
-// ConfigFileAuthBackend – stores OAuth credentials inside config.json._auth
-// ---------------------------------------------------------------------------
-
-/**
- * Custom AuthStorageBackend that persists OAuth credentials to the `_auth`
- * field of config.json, keeping all configuration in a single file.
- */
-export class ConfigFileAuthBackend implements AuthStorageBackend {
-  constructor(private configPath: string) {}
-
-  private ensureFile(): void {
-    const dir = path.dirname(this.configPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-    if (!fs.existsSync(this.configPath)) {
-      fs.writeFileSync(this.configPath, "{}", "utf-8");
-    }
-  }
-
-  private readAuthJson(): string | undefined {
-    this.ensureFile();
-    try {
-      const raw = fs.readFileSync(this.configPath, "utf-8");
-      const config = JSON.parse(raw);
-      if (config._auth && typeof config._auth === "object") {
-        return JSON.stringify(config._auth);
-      }
-      return undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private writeAuthJson(authJson: string): void {
-    this.ensureFile();
-    try {
-      const raw = fs.readFileSync(this.configPath, "utf-8");
-      const config = JSON.parse(raw);
-      config._auth = JSON.parse(authJson);
-      fs.writeFileSync(this.configPath, JSON.stringify(config, null, 2), "utf-8");
-    } catch {
-      // If config.json is unreadable, write a minimal file
-      const config = { _auth: JSON.parse(authJson) };
-      fs.writeFileSync(this.configPath, JSON.stringify(config, null, 2), "utf-8");
-    }
-  }
-
-  withLock<T>(fn: (current: string | undefined) => LockResult<T>): T {
-    const current = this.readAuthJson();
-    const { result, next } = fn(current);
-    if (next !== undefined) {
-      this.writeAuthJson(next);
-    }
-    return result;
-  }
-
-  async withLockAsync<T>(fn: (current: string | undefined) => Promise<LockResult<T>>): Promise<T> {
-    const current = this.readAuthJson();
-    const { result, next } = await fn(current);
-    if (next !== undefined) {
-      this.writeAuthJson(next);
-    }
-    return result;
-  }
-}

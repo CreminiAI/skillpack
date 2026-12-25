@@ -32,7 +32,7 @@ export function createDelegatedCustomTools(
     promptSnippet: definition.promptSnippet,
     promptGuidelines: definition.promptGuidelines,
     parameters: definition.parameters as TSchema,
-    async execute(toolCallId, params) {
+    async execute(toolCallId, params, toolSignal) {
       const runContext = runContextRef.current;
       if (!runContext) {
         throw new Error(
@@ -40,13 +40,15 @@ export function createDelegatedCustomTools(
         );
       }
 
+      const signal = runContextRef.signal ?? toolSignal;
+      signal?.throwIfAborted();
       return toAgentToolResult(
         await client.executeTool({
           toolName: definition.name,
           toolCallId,
           runContext,
           params,
-        }),
+        }, signal),
       );
     },
   }));

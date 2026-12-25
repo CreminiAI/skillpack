@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import cron from "node-cron";
 
 import { getJobFilePath, loadJobFile, saveJobFile } from "../src/job-config.js";
+import { createManageScheduleTool } from "../src/runtime/tools/manage-schedule-tool.js";
 import { SchedulerAdapter } from "../src/runtime/adapters/scheduler.js";
 
 async function withTempDir(run: (dir: string) => Promise<void> | void): Promise<void> {
@@ -239,7 +241,10 @@ test("scheduler triggers jobs with the derived scheduler channelId only", async 
             channelId: args[1] as string,
             options: args[5],
           });
-          return { errorMessage: undefined };
+          const onEvent = args[3] as (event: { type: string }) => void;
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
@@ -279,9 +284,11 @@ test("scheduler can manually trigger one-time jobs", async () => {
       ...createSchedulerContext(dir),
       agent: {
         handleCommand: async () => ({ success: true }),
-        handleMessage: async (_adapter: string, channelId: string) => {
+        handleMessage: async (_adapter: string, channelId: string, _text: string, onEvent: (event: { type: string }) => void) => {
           calls.push(channelId);
-          return { errorMessage: undefined };
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
@@ -335,7 +342,7 @@ test("scheduler broadcasts agent events over IPC", async () => {
           onEvent({ type: "agent_start" });
           onEvent({ type: "text_delta", delta: "Consider increasing budget." });
           onEvent({ type: "agent_end" });
-          return { errorMessage: undefined };
+          return { stopReason: "stop", finalText: "Consider increasing budget." };
         },
       },
     } as any);
@@ -396,7 +403,7 @@ test("scheduler synthesizes agent_end when the runtime omits it", async () => {
         ) => {
           onEvent({ type: "agent_start" });
           onEvent({ type: "text_delta", delta: "Consider trimming low-value searches." });
-          return { errorMessage: undefined };
+          return { stopReason: "stop", finalText: "Consider trimming low-value searches." };
         },
       },
     } as any);
@@ -450,9 +457,13 @@ test("scheduler clears previous context before running and keeps the same channe
         handleMessage: async (
           _adapter: string,
           channelId: string,
+          _text: string,
+          onEvent: (event: { type: string }) => void,
         ) => {
           calls.push({ type: "message", channelId });
-          return { errorMessage: undefined };
+          onEvent({ type: "agent_start" });
+          onEvent({ type: "agent_end" });
+          return { stopReason: "stop", finalText: "" };
         },
       },
     } as any);
@@ -605,5 +616,243 @@ test("scheduler updates jobs between recurring and one-time modes", async () => 
     });
 
     await scheduler.stop();
+  });
+});
+
+test("the Agent can bind a manual task, edit it by id and use it after restart", async () => {
+  await withTempDir(async (dir) => {
+    const scheduler = new SchedulerAdapter();
+    const tool = createManageScheduleTool({ current: scheduler }, "web", "web");
+    const call = async (params: Parameters<typeof tool.execute>[1]) => {
+      const result = await tool.execute(
+        "call",
+        params,
+        undefined,
+        undefined,
+        {} as any,
+      );
+      const content = result.content[0];
+      assert.equal(content.type, "text");
+      return content.text;
+    };
+    await scheduler.start(createSchedulerContext(dir));
+    try {
+      assert.ok(!("promptExamples" in tool.parameters.properties));
+      assert.deepEqual(JSON.parse(await call({ action: "list" })), {
+        jobs: [],
+      });
+      const { job } = JSON.parse(
+        await call({ action: "add", name: "Draft", prompt: "Write a draft" }),
+      );
+      assert.ok(job.id);
+      assert.equal(job.name, "Draft");
+      assert.equal(job.prompt, "Write a draft");
+      assert.equal(job.enabled, true);
+      assert.equal(job.cron, undefined);
+      assert.deepEqual(job.notify, { adapter: "web", channelId: "web" });
+      const { jobs } = JSON.parse(await call({ action: "list" }));
+      assert.equal(jobs[0].id, job.id);
+      assert.equal(jobs[0].prompt, job.prompt);
+      const updated = JSON.parse(
+        await call({
+          action: "update",
+          id: job.id,
+          name: "Revise",
+          prompt: "Revise the draft",
+          cron: "",
+          timezone: "",
+          notifyAdapter: "",
+          notifyChannelId: "",
+        }),
+      );
+      assert.equal(updated.job.id, job.id);
+      assert.match(
+        await call({ action: "update", id: job.id, prompt: "  " }),
+        /prompt/,
+      );
+      assert.match(
+        await call({ action: "update", id: "missing", name: "New" }),
+        /not found/,
+      );
+      assert.match(
+        await call({ action: "update", id: job.id, cron: "invalid" }),
+        /Invalid cron/,
+      );
+      const stored = loadJobFile(dir).jobs;
+      assert.deepEqual(stored, [
+        {
+          id: job.id,
+          name: "Revise",
+          prompt: "Revise the draft",
+          notify: job.notify,
+        },
+      ]);
+      await scheduler.stop();
+      const context = createSchedulerContext(dir);
+      const prompts: string[] = [];
+      context.agent.handleMessage = async (
+        _adapter: string,
+        _channel: string,
+        prompt: string,
+        onEvent: (event: { type: string }) => void,
+      ) => {
+        prompts.push(prompt);
+        onEvent({ type: "agent_start" });
+        return { finalText: "done" };
+      };
+      await scheduler.start(context);
+      assert.deepEqual(
+        JSON.parse(await call({ action: "list" })).jobs,
+        scheduler.listJobs(),
+      );
+      assert.equal((await scheduler.triggerJob(job.id)).success, true);
+      assert.deepEqual(prompts, ["Revise the draft"]);
+      const daily = JSON.parse(
+        await call({
+          action: "add",
+          name: "Daily",
+          prompt: "Analyze competitors",
+          cron: "0 9 * * *",
+        }),
+      ).job;
+      assert.equal(daily.cron, "0 9 * * *");
+      assert.deepEqual(
+        loadJobFile(dir).jobs.map((entry) => entry.id),
+        [job.id, daily.id],
+      );
+    } finally {
+      await scheduler.stop();
+    }
+  });
+});
+
+test("updating a scheduled task keeps its settings and existing examples", async () => {
+  await withTempDir(async (dir) => {
+    const job = {
+      id: "vibe-reports-12abc456",
+      name: "Report",
+      prompt: "Generate report",
+      cron: "0 9 * * *",
+      timezone: "Asia/Shanghai",
+      enabled: false,
+      notify: { adapter: "slack", channelId: "slack-1" },
+      promptExamples: ["Weekly report"],
+    };
+    saveJobFile(dir, { jobs: [job] });
+    const scheduler = new SchedulerAdapter();
+    await scheduler.start(createSchedulerContext(dir));
+    try {
+      const tool = createManageScheduleTool(
+        { current: scheduler },
+        "web",
+        "web",
+      );
+      await tool.execute(
+        "edit",
+        { action: "update", id: job.id, name: "Daily" },
+        undefined,
+        undefined,
+        {} as any,
+      );
+      assert.deepEqual(loadJobFile(dir).jobs, [{ ...job, name: "Daily" }]);
+      const update = (
+        fields: Omit<Parameters<typeof tool.execute>[1], "action" | "id">,
+      ) =>
+        tool.execute(
+          "edit",
+          { action: "update", id: job.id, ...fields },
+          undefined,
+          undefined,
+          {} as any,
+        );
+      const edited = await update({
+        name: "",
+        prompt: "Compare prices",
+        cron: "",
+        timezone: " ",
+        notifyAdapter: " ",
+        notifyChannelId: "",
+      });
+      const expected = { ...job, name: "Daily", prompt: "Compare prices" };
+      assert.ok(!edited.isError);
+      assert.deepEqual(loadJobFile(dir).jobs, [expected]);
+      assert.deepEqual(scheduler.listJobs()[0], {
+        ...expected,
+        running: false,
+        notifyFailed: false,
+      });
+      for (const invalid of [
+        { name: "Changed", notifyAdapter: "web" },
+        { notifyChannelId: "other", notifyAdapter: "slack" },
+        { prompt: "", name: " ", cron: "", timezone: "" },
+        { cron: "invalid" },
+        { clearSchedule: true, cron: "0 8 * * *" },
+      ]) {
+        assert.equal((await update(invalid)).isError, true);
+        assert.deepEqual(loadJobFile(dir).jobs, [expected]);
+      }
+      await update({
+        name: "Price Watch",
+        prompt: "",
+        cron: "0 8 * * *",
+        timezone: "",
+      });
+      assert.deepEqual(loadJobFile(dir).jobs, [
+        { ...expected, name: "Price Watch", cron: "0 8 * * *" },
+      ]);
+      await update({ clearSchedule: true });
+      const manual = loadJobFile(dir).jobs[0];
+      assert.equal(manual.id, job.id);
+      assert.equal(manual.cron, undefined);
+      assert.equal(manual.timezone, undefined);
+    } finally {
+      await scheduler.stop();
+    }
+  });
+});
+
+test("a Vibe draft persists schedules but only the installed app starts the timer", async (t) => {
+  await withTempDir(async (dir) => {
+    const schedule = t.mock.method(cron, "schedule");
+    const draft = new SchedulerAdapter(true);
+    const installed = new SchedulerAdapter();
+    try {
+      await draft.start(createSchedulerContext(dir));
+      const job = {
+        id: "daily",
+        name: "Daily",
+        prompt: "Summarize",
+        cron: "0 9 * * *",
+        notify: { adapter: "web", channelId: "web" },
+      };
+      assert.ok(draft.addJob(job).success);
+      assert.ok(draft.setEnabled(job.id, false).success);
+      assert.ok(draft.setEnabled(job.id, true).success);
+      await draft.stop();
+      await draft.start(createSchedulerContext(dir));
+      assert.equal(draft.listJobs()[0].enabled, true);
+      assert.equal(schedule.mock.callCount(), 0);
+      await installed.start(createSchedulerContext(dir));
+      assert.equal(schedule.mock.callCount(), 1);
+    } finally {
+      await draft.stop();
+      await installed.stop();
+    }
+  });
+});
+
+test("draft startup rejects a partial task list before edits can drop an invalid schedule", async () => {
+  await withTempDir(async (dir) => {
+    const job = {
+      id: "valid",
+      name: "Review",
+      prompt: "Review copy",
+      notify: { adapter: "web", channelId: "web" },
+    };
+    const jobs = [job, { ...job, id: "invalid", cron: "invalid" }];
+    saveJobFile(dir, { jobs });
+    const draft = new SchedulerAdapter(true);
+    await assert.rejects(draft.start(createSchedulerContext(dir)), /Invalid cron/);
+    assert.deepEqual(loadJobFile(dir).jobs, jobs);
   });
 });

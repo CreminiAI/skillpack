@@ -28,6 +28,11 @@ let oauthLogoutBtn;
 let oauthStatusIndicator;
 let oauthStatusText;
 let statusEl;
+let oauthPending;
+let oauthAuthLink;
+let oauthManual;
+let oauthCode;
+let oauthPoll;
 
 // --- Public API ---
 
@@ -52,6 +57,10 @@ export function initApiKeyDialog() {
   oauthStatusIndicator = document.getElementById("oauth-status-indicator");
   oauthStatusText = document.getElementById("oauth-status-text");
   statusEl = document.getElementById("apikey-status");
+  oauthPending = document.getElementById("oauth-pending");
+  oauthAuthLink = document.getElementById("oauth-auth-link");
+  oauthManual = document.getElementById("oauth-manual");
+  oauthCode = document.getElementById("oauth-code");
 
   if (!dialog) return;
 
@@ -76,6 +85,17 @@ export function initApiKeyDialog() {
   if (oauthLogoutBtn) {
     oauthLogoutBtn.addEventListener("click", handleOAuthLogout);
   }
+  document.getElementById("oauth-cancel-btn").addEventListener("click", () => {
+    void sendOAuthAction("cancel", { provider: providerSelect.value }).catch(showOAuthError);
+  });
+  document.getElementById("oauth-submit-code").addEventListener("click", async () => {
+    try {
+      await sendOAuthAction("code", { provider: providerSelect.value, code: oauthCode.value });
+      oauthCode.value = "";
+    } catch (error) {
+      showOAuthError(error);
+    }
+  });
   if (baseUrlInput) {
     baseUrlInput.addEventListener("input", updateModelIdVisibility);
   }
@@ -265,41 +285,46 @@ async function handleSave() {
 async function handleOAuthLogin() {
   const provider = providerSelect.value;
   oauthLoginBtn.disabled = true;
+  const authorizationTab = window.open("about:blank", "_blank");
+  if (authorizationTab) authorizationTab.opener = null;
   setStatus("Starting OAuth login...", "warning");
 
   try {
-    // Ensure provider is saved first
-    await saveConfigData({ provider });
-    
-    const res = await fetch("/api/oauth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider }),
-    });
-    const data = await res.json();
-
-    if (data.authUrl) {
-      window.open(data.authUrl, "_blank");
-      setStatus("Waiting for authorization in browser...", "warning");
-      pollOAuthStatus();
-    } else {
-      setStatus("OAuth process started. Check terminal for URL if browser didn't open.", "warning");
-      pollOAuthStatus();
+    if (provider !== state.config.provider) {
+      await saveConfigData({ provider, baseUrl: "", modelId: "", apiProtocol: "" });
+      Object.assign(state.config, { provider, baseUrl: "", modelId: "", apiProtocol: "" });
     }
+    const data = await sendOAuthAction("login", { provider });
+    if (data.error) throw new Error(data.error);
+    if (data.authUrl && authorizationTab) authorizationTab.location = data.authUrl;
+    else authorizationTab?.close();
+    updateOAuthLogin(data);
   } catch (err) {
-    setStatus("Login failed: " + err.message, "error");
+    authorizationTab?.close();
+    showOAuthError(err);
     oauthLoginBtn.disabled = false;
   }
+}
+
+async function sendOAuthAction(action, body) {
+  const res = await fetch(`/api/oauth/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "OAuth request failed.");
+  return data;
+}
+
+function showOAuthError(error) {
+  setStatus(error.message, "error");
 }
 
 async function handleOAuthLogout() {
   const provider = providerSelect.value;
   try {
-    await fetch("/api/oauth/logout", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider }),
-    });
+    await sendOAuthAction("logout", { provider });
     updateOAuthUI(false);
     state.config.oauthConnected = false;
     updateApiKeyButton();
@@ -311,36 +336,45 @@ async function handleOAuthLogout() {
 }
 
 async function checkOAuthStatus() {
+  const provider = providerSelect.value;
   try {
-    const res = await fetch("/api/oauth/status");
-    const { connected } = await res.json();
-    updateOAuthUI(connected);
-    state.config.oauthConnected = connected;
-    updateApiKeyButton();
-    refreshWebSocketConnectionPreference();
+    const res = await fetch(`/api/oauth/status?provider=${encodeURIComponent(provider)}`);
+    if (!res.ok) throw new Error("Could not check OAuth login status.");
+    const status = await res.json();
+    if (providerSelect.value === provider) updateOAuthLogin(status);
   } catch (err) {
-    console.error("Failed to check OAuth status:", err);
+    showOAuthError(err);
+    oauthLoginBtn.disabled = false;
   }
 }
 
-function pollOAuthStatus() {
-  const interval = setInterval(async () => {
-    const res = await fetch("/api/oauth/status");
-    const { connected } = await res.json();
-    if (connected) {
-      clearInterval(interval);
-      updateOAuthUI(true);
-      state.config.oauthConnected = true;
-      state.restartRequired = true;
-      updateApiKeyButton();
-      refreshWebSocketConnectionPreference();
-      setStatus("Connected successfully!", "success");
-      updateRestartButton(true);
-    }
-  }, 2000);
-  
-  // Timeout after 5 minutes
-  setTimeout(() => clearInterval(interval), 300000);
+function updateOAuthLogin(status) {
+  clearTimeout(oauthPoll);
+  const pending = status.status === "pending";
+  const wasPending = !oauthPending.hidden;
+  oauthPending.hidden = !pending;
+  oauthAuthLink.hidden = !status.authUrl;
+  oauthManual.hidden = !status.canSubmitCode;
+  if (status.authUrl) oauthAuthLink.href = status.authUrl;
+  if (pending) {
+    oauthLoginBtn.disabled = true;
+    setStatus("Waiting for authorization in your browser.", "warning");
+    oauthPoll = setTimeout(checkOAuthStatus, 2000);
+    return;
+  }
+  oauthCode.value = "";
+  updateOAuthUI(!!status.connected);
+  if (status.provider === state.config.provider) {
+    state.config.oauthConnected = !!status.connected;
+    updateApiKeyButton();
+    refreshWebSocketConnectionPreference();
+  }
+  if (status.error) setStatus(status.error, "error");
+  if (status.connected && wasPending) {
+    state.restartRequired = true;
+    setStatus("Connected. Restart service to apply changes.", "success");
+    updateRestartButton(true);
+  }
 }
 
 function updateOAuthUI(connected) {

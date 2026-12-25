@@ -145,9 +145,6 @@ export class TelegramAdapter implements PlatformAdapter, MessageSender {
 
     const onEvent = (event: AgentEvent) => {
       switch (event.type) {
-        case "text_delta":
-          finalText += event.delta;
-          break;
         case "file_output":
           pendingFiles.push({
             filePath: event.filePath,
@@ -168,6 +165,8 @@ export class TelegramAdapter implements PlatformAdapter, MessageSender {
         attachments.length > 0 ? attachments : undefined,
       );
 
+      if (result.stopReason === "aborted") return;
+      finalText = result.finalText;
       if (result.errorMessage) {
         hasError = true;
         errorMessage = sanitizeAdapterErrorMessage(result.errorMessage);

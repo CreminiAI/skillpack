@@ -1,7 +1,6 @@
 import express from "express";
 import path from "node:path";
 import fs from "node:fs";
-import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { exec } from "node:child_process";
 
@@ -16,11 +15,11 @@ import {
   canonicalizeDir,
 } from "./registry.js";
 import { loadConfig as loadPackConfig } from "../pack-config.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import { packageRoot } from "../shared/package-paths.js";
 
 export interface ServerOptions {
   rootDir: string;
+  workspaceDir?: string;
   host?: string;
   port?: number;
   runtimeMode?: "standalone" | "embedded";
@@ -65,12 +64,14 @@ export async function startServer(options: ServerOptions): Promise<void> {
       ? "embedded"
       : "standalone",
   } = options;
+  // Validate when executing, so saved conversations remain readable if a user moves the folder.
+  const workspaceDir = options.workspaceDir ?? process.env.SKILLPACK_WORKSPACE_DIR;
 
   // ---------------------------------------------------------------------------
   // Read runtime configuration: data/config.json first, env vars override
   // ---------------------------------------------------------------------------
 
-  const dataConfig = configManager.load(rootDir);
+  const dataConfig = configManager.load(rootDir, runtimeMode);
   const apiKey = dataConfig.apiKey || "";
   const provider = dataConfig.provider || "openai";
   const canonicalRootDir = canonicalizeDir(rootDir);
@@ -88,7 +89,6 @@ export async function startServer(options: ServerOptions): Promise<void> {
   // ---------------------------------------------------------------------------
 
   // Resolve web directory: prefer rootDir/web, fallback to package-distributed web/
-  const packageRoot = path.resolve(__dirname, "..");
   const webDir = fs.existsSync(path.join(rootDir, "web"))
     ? path.join(rootDir, "web")
     : path.join(packageRoot, "web");
@@ -120,11 +120,13 @@ export async function startServer(options: ServerOptions): Promise<void> {
   const agent = new PackAgent({
     apiKey,
     rootDir,
+    workspaceDir,
     provider,
     modelId,
     baseUrl,
     apiProtocol,
     reasoning,
+    runtimeMode,
     hostRequestHeadersEnabled:
       runtimeMode === "embedded" &&
       process.env.SKILLPACK_HOST_REQUEST_HEADERS === "1",
@@ -133,6 +135,13 @@ export async function startServer(options: ServerOptions): Promise<void> {
       process.env.SKILLPACK_HOST_MCP_TOOLS === "1",
     lifecycleHandler: lifecycle,
   });
+  await agent.initialize();
+  lifecycle.registerRuntime(
+    () => agent.shutdown(),
+    () => {
+      if (runtimeMode === "standalone") registryDeregister(canonicalRootDir, process.pid);
+    },
+  );
 
   // ---------------------------------------------------------------------------
   // Start adapters
@@ -277,12 +286,13 @@ export async function startServer(options: ServerOptions): Promise<void> {
   };
 
   // Scheduler adapter (starts AFTER all IM adapters and loads job.json)
-  let schedulerAdapter: import("./adapters/scheduler.js").SchedulerAdapter | null = null;
-
   // Always import scheduler so that the Agent tool can manage jobs dynamically
   try {
     const { SchedulerAdapter } = await import("./adapters/scheduler.js");
-    schedulerAdapter = new SchedulerAdapter();
+    const isDraft =
+      runtimeMode === "embedded" &&
+      process.env.FREVANA_AGENT_APP_INSTANCE_ID?.startsWith("vibe-") === true;
+    const schedulerAdapter = new SchedulerAdapter(isDraft);
     await schedulerAdapter.start({
       agent,
       server,
@@ -295,13 +305,10 @@ export async function startServer(options: ServerOptions): Promise<void> {
     });
     adapters.push(schedulerAdapter);
     adapterMap.set(schedulerAdapter.name, schedulerAdapter);
+    // A failed load leaves an empty map. Exposing it would overwrite the original jobs on add.
+    agent.setScheduler(schedulerAdapter);
   } catch (err) {
     console.error("[Scheduler] Failed to start:", err);
-  }
-
-  // Inject scheduler reference into agent for the manage_scheduled_task tool
-  if (schedulerAdapter) {
-    agent.setScheduler(schedulerAdapter);
   }
 
   lifecycle.registerAdapters(adapters);
@@ -347,12 +354,10 @@ export async function startServer(options: ServerOptions): Promise<void> {
   };
 
   process.on("SIGINT", () => {
-    registryDeregister(canonicalRootDir, process.pid);
     void lifecycle.requestShutdown("signal");
   });
 
   process.on("SIGTERM", () => {
-    registryDeregister(canonicalRootDir, process.pid);
     void lifecycle.requestShutdown("signal");
   });
 

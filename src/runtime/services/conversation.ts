@@ -1,10 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  parseSessionEntries,
-  type SessionEntry,
-  type SessionMessageEntry,
-} from "@earendil-works/pi-coding-agent";
+import { readChannelHistory, type SessionEntry } from "../pi/pi-session-reader.js";
 import {
   detectPlatformFromChannelId,
   type RuntimePlatform,
@@ -131,33 +127,18 @@ export class ConversationService {
       }
 
       const channelDir = path.join(sessionsDir, channelId);
-      const sessionFile = this.findLatestSessionFile(channelDir);
-
-      let messageCount = 0;
-      let lastMessageAt = "";
-      let lastMessagePreview = "";
-
-      if (sessionFile) {
-        const entries = this.loadEntries(sessionFile);
-        const messages = entries.filter(
-          (entry): entry is SessionMessageEntry => entry.type === "message",
-        );
-        messageCount = messages.length;
-
-        const lastMessage = messages[messages.length - 1];
-        if (lastMessage) {
-          lastMessageAt = lastMessage.timestamp;
-          lastMessagePreview = this.extractTextPreview(lastMessage, 100);
-        }
-      }
+      const history = readChannelHistory(channelDir);
+      const messages = history ? this.renderMessages(history.entries) : [];
+      const lastMessage = messages.at(-1);
+      const preview = lastMessage?.text ?? "";
 
       results.push({
         channelId,
         platform,
-        sessionFile,
-        messageCount,
-        lastMessageAt,
-        lastMessagePreview,
+        sessionFile: history?.file ?? null,
+        messageCount: messages.length,
+        lastMessageAt: lastMessage?.timestamp ?? "",
+        lastMessagePreview: preview.length > 100 ? `${preview.slice(0, 100)}…` : preview,
       });
     }
 
@@ -193,15 +174,16 @@ export class ConversationService {
       "sessions",
       channelId,
     );
-    const sessionFile = this.findLatestSessionFile(channelDir);
-    if (!sessionFile) return [];
-
     const safeLimit = Number.isFinite(limit)
       ? Math.max(0, Math.floor(limit))
       : 100;
     if (safeLimit === 0) return [];
 
-    const entries = this.loadEntries(sessionFile);
+    const history = readChannelHistory(channelDir);
+    return history ? this.renderMessages(history.entries).slice(-safeLimit) : [];
+  }
+
+  private renderMessages(entries: SessionEntry[]): ConversationMessage[] {
     const toolResultsById = this.collectToolResultStates(entries);
     const messages: ConversationMessage[] = [];
     let pendingBlocks: ConversationBlock[] = [];
@@ -236,7 +218,9 @@ export class ConversationService {
       if (role === "user") {
         flushPendingAssistant();
 
-        const text = this.extractText(entry.message);
+        const content = entry.message.content;
+        const hasImage = Array.isArray(content) && content.some((part) => part.type === "image");
+        const text = this.extractText(entry.message) || (hasImage ? "[Image attachment]" : "");
         if (!text) continue;
 
         messages.push({
@@ -293,38 +277,7 @@ export class ConversationService {
 
     flushPendingAssistant();
 
-    return messages.slice(-safeLimit);
-  }
-
-  private findLatestSessionFile(channelDir: string): string | null {
-    if (!fs.existsSync(channelDir)) return null;
-    let stats: fs.Stats;
-    try {
-      stats = fs.statSync(channelDir);
-    } catch {
-      return null;
-    }
-    if (!stats.isDirectory()) return null;
-
-    const files = fs
-      .readdirSync(channelDir)
-      .filter((file) => file.endsWith(".jsonl"))
-      .sort((a, b) => b.localeCompare(a));
-
-    return files[0] ? path.join(channelDir, files[0]) : null;
-  }
-
-  private loadEntries(filePath: string): SessionEntry[] {
-    try {
-      const content = fs.readFileSync(filePath, "utf-8");
-      const fileEntries = parseSessionEntries(content);
-      return fileEntries.filter(
-        (entry): entry is SessionEntry => entry.type !== "session",
-      );
-    } catch (err) {
-      console.warn(`[ConversationService] Failed to load ${filePath}:`, err);
-      return [];
-    }
+    return messages;
   }
 
   private extractText(message: any): string {
@@ -337,14 +290,6 @@ export class ConversationService {
       .map((item: any) => (typeof item?.text === "string" ? item.text : ""))
       .join("")
       .trim();
-  }
-
-  private extractTextPreview(
-    entry: SessionMessageEntry,
-    maxLen: number,
-  ): string {
-    const text = this.extractText(entry.message);
-    return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text;
   }
 
   private collectToolResultStates(

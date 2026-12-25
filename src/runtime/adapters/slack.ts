@@ -307,9 +307,7 @@ export class SlackAdapter implements PlatformAdapter, MessageSender {
     const placeholder = await this.sendPlaceholderMessage(client, route);
 
     const onEvent = (event: AgentEvent) => {
-      if (event.type === "text_delta") {
-        finalText += event.delta;
-      } else if (event.type === "file_output") {
+      if (event.type === "file_output") {
         pendingFiles.push({
           filePath: event.filePath,
           caption: event.caption,
@@ -326,6 +324,11 @@ export class SlackAdapter implements PlatformAdapter, MessageSender {
         onEvent,
         attachments.length > 0 ? attachments : undefined,
       );
+      if (result.stopReason === "aborted") {
+        if (placeholder) await this.deleteMessageSafe(client, route, placeholder.ts);
+        return;
+      }
+      finalText = result.finalText;
       if (result.errorMessage) {
         hasError = true;
         errorMessage = sanitizeAdapterErrorMessage(result.errorMessage);
