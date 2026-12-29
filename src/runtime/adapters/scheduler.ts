@@ -109,6 +109,11 @@ export class SchedulerAdapter implements PlatformAdapter {
   // Draft and installed runtimes can coexist. Only the installed app owns the timer.
   constructor(private readonly isDraft = false) {}
 
+  // Cloud runtimes still expose jobs for manual runs. Only the server owns their clocks.
+  private get runsCron(): boolean {
+    return !this.isDraft && process.env.SKILLPACK_EXTERNAL_SCHEDULER !== "1";
+  }
+
   async start(ctx: AdapterContext): Promise<void> {
     this.agent = ctx.agent;
     this.rootDir = ctx.rootDir;
@@ -191,7 +196,7 @@ export class SchedulerAdapter implements PlatformAdapter {
 
     // Create cron task only for recurring enabled jobs
     let task: ReturnType<typeof cron.schedule> | null = null;
-    if (normalizedCron && normalizedConfig.enabled !== false && !this.isDraft) {
+    if (normalizedCron && normalizedConfig.enabled !== false && this.runsCron) {
       task = this.createCronTask(normalizedConfig);
       console.log(
         `[Scheduler] Job "${normalizedConfig.name}" scheduled: ${normalizedCron}${normalizedConfig.timezone ? ` (${normalizedConfig.timezone})` : ""}`,
@@ -456,7 +461,7 @@ export class SchedulerAdapter implements PlatformAdapter {
 
     job.config.enabled = enabled;
 
-    if (enabled && !job.task && !this.isDraft) {
+    if (enabled && !job.task && this.runsCron) {
       // Create a new cron task for a previously disabled job
       job.task = this.createCronTask(job.config);
     } else if (enabled && job.task) {

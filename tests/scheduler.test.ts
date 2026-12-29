@@ -856,3 +856,27 @@ test("draft startup rejects a partial task list before edits can drop an invalid
     assert.deepEqual(loadJobFile(dir).jobs, jobs);
   });
 });
+
+test("a cloud scheduler keeps enabled jobs without starting a second clock", async (t) => {
+  const previous = process.env.SKILLPACK_EXTERNAL_SCHEDULER;
+  process.env.SKILLPACK_EXTERNAL_SCHEDULER = "1";
+  const schedule = t.mock.method(cron, "schedule");
+  const runtime = new SchedulerAdapter();
+  try {
+    await withTempDir(async (dir) => {
+      await runtime.start(createSchedulerContext(dir));
+      assert.ok(runtime.addJob({
+        id: "daily", name: "Daily", prompt: "Report", cron: "0 9 * * *",
+        notify: { adapter: "web", channelId: "web" },
+      }).success);
+      runtime.setEnabled("daily", false);
+      runtime.setEnabled("daily", true);
+      assert.equal(runtime.listJobs()[0].enabled, true);
+      assert.equal(schedule.mock.callCount(), 0);
+    });
+  } finally {
+    await runtime.stop();
+    if (previous === undefined) delete process.env.SKILLPACK_EXTERNAL_SCHEDULER;
+    else process.env.SKILLPACK_EXTERNAL_SCHEDULER = previous;
+  }
+});

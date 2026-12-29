@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
+import { WebSocket } from "ws";
 import type { AuthInteraction } from "@earendil-works/pi-ai";
 
 import { WebAdapter } from "../src/runtime/adapters/web.js";
@@ -34,7 +35,7 @@ test("web adapter can proactively send a scheduled result to active web clients"
       { type: "text_delta", delta: "Scheduled report ready" },
       { type: "message_end", role: "assistant" },
       { done: true },
-    ],
+    ].map((event) => ({ ...event, source: "scheduler" })),
   );
 });
 
@@ -97,4 +98,45 @@ test("web OAuth selects browser login, exposes manual fallback and reports cance
   assert.equal((await call("/config")).oauthConnected, true);
   await call("/oauth/logout", { provider });
   assert.equal((await call("/oauth/status")).connected, false);
+});
+
+test("web prompts and abort address exactly one web run", async (t) => {
+  const app = express();
+  app.use(express.json());
+  const server = createServer(app);
+  const adapter = new WebAdapter();
+  const calls: unknown[] = [];
+  const agent = {
+    hasAuth: async () => new Promise((resolve) => setTimeout(() => resolve(true), 50)),
+    handleMessage: async (...args: unknown[]) => {
+      calls.push(args[5]);
+      return {};
+    },
+    abort: async (channel: string, runId: string) => {
+      calls.push([channel, runId]);
+      return true;
+    },
+  } as unknown as IPackAgent;
+  await adapter.start({ app, server, rootDir: os.tmpdir(), agent, lifecycle: {} as never });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const host = "127.0.0.1:" + address.port;
+  const socket = new WebSocket("ws://" + host + "/api/chat");
+  t.after(async () => {
+    socket.terminate();
+    await adapter.stop();
+    server.close();
+  });
+  await once(socket, "open");
+  socket.send(JSON.stringify({ text: "Hello", runId: "r1" }));
+  await once(socket, "message");
+  const abort = (body: object) => fetch("http://" + host + "/api/chat/abort", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  assert.equal((await abort({})).status, 400);
+  assert.equal((await abort({ channelId: "scheduler-x", runId: "r1" })).status, 400);
+  assert.deepEqual(await (await abort({ runId: "r1" })).json(), { aborted: true });
+  assert.deepEqual(calls, [{ runId: "r1" }, ["web", "r1"]]);
 });

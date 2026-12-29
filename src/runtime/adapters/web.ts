@@ -32,7 +32,7 @@ function parseCommand(text: string) {
   return resolveCommand(text.trim().toLowerCase());
 }
 
-function sendWsEvent(ws: WebSocket, event: AgentEvent): void {
+function sendWsEvent(ws: WebSocket, event: AgentEvent & { source?: "scheduler" }): void {
   if (ws.readyState !== ws.OPEN) return;
   ws.send(JSON.stringify(event));
 }
@@ -424,6 +424,14 @@ export class WebAdapter implements PlatformAdapter {
       res.json(result);
     });
 
+    app.post("/api/chat/abort", async (req, res) => {
+      const { runId, channelId = DEFAULT_WEB_CHANNEL_ID } = req.body ?? {};
+      if (channelId !== DEFAULT_WEB_CHANNEL_ID || typeof runId !== "string" || !runId.trim()) {
+        return res.status(400).json({ error: "A web runId is required" });
+      }
+      res.json({ aborted: await agent.abort(channelId, runId) });
+    });
+
     // -- WebSocket ----------------------------------------------------------
 
     this.wss = new WebSocketServer({ noServer: true });
@@ -444,13 +452,19 @@ export class WebAdapter implements PlatformAdapter {
       const provider = url.searchParams.get("provider") || config.provider || "openai";
       const type = SUPPORTED_PROVIDERS[provider]?.authType ?? "api_key";
 
+      // A server-owned turn sends its prompt as soon as the handshake completes.
+      // Buffer it until the authentication check has installed the message handler.
+      ws.pause();
       void agent.hasAuth(provider, type).then((hasAuth) => {
         if (!hasAuth) {
           ws.send(JSON.stringify({ error: "Please configure authentication first" }));
           ws.close();
           return;
         }
-        if (ws.readyState === ws.OPEN) this.handleWsConnection(ws, DEFAULT_WEB_CHANNEL_ID, agent);
+        if (ws.readyState === ws.OPEN) {
+          this.handleWsConnection(ws, DEFAULT_WEB_CHANNEL_ID, agent);
+          ws.resume();
+        }
       }).catch(() => {
         ws.send(JSON.stringify({ error: "Could not check authentication" }));
         ws.close();
@@ -497,10 +511,10 @@ export class WebAdapter implements PlatformAdapter {
     }
 
     for (const socket of activeSockets) {
-      sendWsEvent(socket, { type: "message_start", role: "assistant" });
-      sendWsEvent(socket, { type: "text_delta", delta: text });
-      sendWsEvent(socket, { type: "message_end", role: "assistant" });
-      socket.send(JSON.stringify({ done: true }));
+      sendWsEvent(socket, { source: "scheduler", type: "message_start", role: "assistant" });
+      sendWsEvent(socket, { source: "scheduler", type: "text_delta", delta: text });
+      sendWsEvent(socket, { source: "scheduler", type: "message_end", role: "assistant" });
+      socket.send(JSON.stringify({ source: "scheduler", done: true }));
     }
   }
 
@@ -546,7 +560,10 @@ export class WebAdapter implements PlatformAdapter {
           this.ipcBroadcaster?.broadcastAgentEvent(channelId, event);
         };
 
-        const result = await agent.handleMessage("web", channelId, text, onEvent);
+        const runId = typeof payload.runId === "string" ? payload.runId.trim() : "";
+        const result = await agent.handleMessage(
+          "web", channelId, text, onEvent, undefined, runId ? { runId } : undefined,
+        );
 
         if (result.errorMessage) {
           ws.send(JSON.stringify({ error: result.errorMessage }));
