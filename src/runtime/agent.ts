@@ -436,15 +436,29 @@ export class PackAgent implements IPackAgent {
         return [];
       }),
     ]));
+    // A Web host can acknowledge delivery over IPC. IM and scheduled
+    // notifications still need the adapter's local file_output event.
+    const hostTools = delegatedDefinitions.filter(
+      (tool) => tool.name !== "send_file" || triggerType === "web",
+    );
     const customTools: ToolDefinition[] = [
-      createSendFileTool(fileOutputCallbackRef),
       ...createDelegatedCustomTools(
-        delegatedDefinitions, this.delegatedCustomToolClient, delegatedToolRunContextRef,
+        hostTools,
+        this.delegatedCustomToolClient,
+        delegatedToolRunContextRef,
       ),
       ...createDelegatedMcpTools(
         mcpDefinitions, this.delegatedMcpToolClient, delegatedToolRunContextRef,
       ),
     ];
+    if (!hostTools.some((tool) => tool.name === "send_file")) {
+      customTools.unshift(
+        createSendFileTool(
+          fileOutputCallbackRef,
+          triggerType === "web" && !embedded,
+        ),
+      );
+    }
     if (triggerType !== "scheduler") {
       customTools.push(createManageScheduleTool(this.schedulerRef, triggerType, channelId));
     }

@@ -53,6 +53,7 @@ export type FileOutputCallback = (event: FileOutputEvent) => void;
  */
 export function createSendFileTool(
   fileOutputCallbackRef: { current: FileOutputCallback | null },
+  unconfirmedWebDelivery = false,
 ): ToolDefinition<typeof SendFileParams> {
   return {
     name: "send_file",
@@ -99,22 +100,23 @@ export function createSendFileTool(
 
       // Emit the file output event
       const callback = fileOutputCallbackRef.current;
-      if (callback) {
-        callback({
-          type: "file_output",
-          filePath,
-          filename,
-          mimeType,
-          caption,
-        });
-      }
+      if (!callback) throw new Error("No active file delivery channel.");
+      callback({
+        type: "file_output",
+        filePath,
+        filename,
+        mimeType,
+        caption,
+      });
 
       const sizeKB = (stats.size / 1024).toFixed(1);
       return {
         content: [
           {
             type: "text",
-            text: `File "${filename}" (${sizeKB}KB) has been sent to the user.`,
+            text: unconfirmedWebDelivery
+              ? `File "${filename}" was submitted to the Web channel. Delivery is unconfirmed. Do not claim it was sent.`
+              : `File "${filename}" (${sizeKB}KB) has been sent to the user.`,
           },
         ],
         details: undefined,

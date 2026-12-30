@@ -136,6 +136,90 @@ test("PackAgent reuses its host IPC client for request headers", async () => {
   }
 });
 
+test("only a Web host advertising send_file replaces the local channel tool", async () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "skillpack-delivery-"));
+  const agent = new PackAgent({
+    apiKey: "",
+    rootDir,
+    provider: "openai",
+    modelId: "gpt-5.4",
+    lifecycleHandler: {
+      requestRestart: async () => ({ success: true }),
+      requestShutdown: async () => ({ success: true }),
+    },
+  });
+  const runtime = agent as any;
+  const host = runtime.delegatedCustomToolClient;
+  const definition = {
+    name: "send_file",
+    label: "Cloud",
+    description: "Cloud delivery",
+    parameters: { type: "object" },
+  };
+  try {
+    const model = await runtime.runtime.prepareRequest();
+    for (const [adapter, advertised] of [
+      ["web", true],
+      ["telegram", true],
+      ["slack", true],
+      ["feishu", true],
+      ["scheduler", true],
+      ["web", false],
+    ] as const) {
+      const delegated = adapter === "web" && advertised;
+      host.listDefinitions = async () => (advertised ? [definition] : []);
+      const run = new RunHandle(() => {});
+      const context = {
+        runId: run.runId,
+        channelId: adapter,
+        triggerType: adapter,
+      };
+      const { session, delegatedToolRunContextRef, fileOutputCallbackRef } =
+        await runtime.createSession(context, model, run);
+      try {
+        assert.equal(
+          session._customTools.filter((tool: any) => tool.name === "send_file")
+            .length,
+          1,
+        );
+        const tool = session.getToolDefinition("send_file");
+        assert.equal(tool.label, delegated ? "Cloud" : "Send File");
+        if (delegated) {
+          delegatedToolRunContextRef.current = {
+            runId: run.runId,
+            channelId: "web",
+            adapter,
+          };
+          host.executeTool = async () => {
+            throw new Error("Confirmation rejected");
+          };
+          await assert.rejects(
+            tool.execute("call", { filePath: "/x" }),
+            /Confirmation rejected/,
+          );
+        } else {
+          const events: unknown[] = [];
+          const local = path.join(rootDir, "sample.txt");
+          fs.writeFileSync(local, "sample");
+          fileOutputCallbackRef.current = (event: unknown) =>
+            events.push(event);
+          const result = await tool.execute("call", { filePath: local });
+          assert.equal(events.length, 1);
+          assert.match(
+            result.content[0].text,
+            adapter === "web" ? /unconfirmed/i : /has been sent/,
+          );
+        }
+      } finally {
+        session.dispose();
+      }
+    }
+  } finally {
+    await agent.shutdown();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
 test("gateway enables explicit reasoning and budgets unlisted models", () => {
   const model = createGatewayModel({
     provider: "openai",
