@@ -99,6 +99,43 @@ test("an abort seals the run when the SDK cannot settle within the cancellation 
   assert.deepEqual(types, ["agent_start", "agent_end"]);
 });
 
+test("standalone run headers are opt-in, isolated and sanitized", async (t) => {
+  const rootDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "skillpack-run-header-"),
+  );
+  const original = process.env.SKILLPACK_RUN_ID_HEADER;
+  t.after(() => {
+    if (original === undefined) delete process.env.SKILLPACK_RUN_ID_HEADER;
+    else process.env.SKILLPACK_RUN_ID_HEADER = original;
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
+  const headers = async (name: string, runId: string) => {
+    process.env.SKILLPACK_RUN_ID_HEADER = name;
+    const agent = new PackAgent({
+      apiKey: "",
+      rootDir,
+      provider: "openai",
+      modelId: "gpt-5.4",
+      runtimeMode: "standalone",
+      lifecycleHandler: {} as never,
+    });
+    try {
+      return await agent["resolveRequestHeaders"]({
+        runId,
+        channelId: "web",
+        triggerType: "web",
+      });
+    } finally {
+      await agent.shutdown();
+    }
+  };
+  assert.deepEqual(await headers("", "one"), {});
+  assert.deepEqual(await headers("X-Run-Id", "one"), { "X-Run-Id": "one" });
+  assert.deepEqual(await headers("X-Run-Id", "two"), { "X-Run-Id": "two" });
+  assert.deepEqual(await headers("Authorization", "one"), {});
+  assert.deepEqual(await headers("X-Run-Id", "bad\r\nvalue"), {});
+});
+
 test("PackAgent reuses its host IPC client for request headers", async () => {
   const rootDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "skillpack-agent-host-headers-"),

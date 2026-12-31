@@ -167,6 +167,7 @@ These variables are read by the runtime at startup and can override runtime fiel
 | `SKILLPACK_API_KEY` | Highest-priority runtime API key override | — |
 | `SKILLPACK_PROVIDER` | Highest-priority runtime provider override | — |
 | `SKILLPACK_BASE_URL` | Highest-priority runtime base URL override | — |
+| `SKILLPACK_RUN_ID_HEADER` | Optional HTTP header name (e.g. `X-Run-Id`) for sending the current run ID to the model provider in standalone mode. The ID is for correlation only. | — |
 | `SKILLPACK_MODEL_ID` | Highest-priority runtime model ID override | — |
 | `SKILLPACK_API_PROTOCOL` | Highest-priority runtime API protocol override | — |
 | `SKILLPACK_REASONING` | Highest-priority runtime reasoning flag override | — |

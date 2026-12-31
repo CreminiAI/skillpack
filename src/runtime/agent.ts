@@ -362,12 +362,21 @@ export class PackAgent implements IPackAgent {
     signal?: AbortSignal,
   ): Promise<Record<string, string>> {
     try {
-      const headers = await (this.options.requestHeadersProvider
-        ? this.options.requestHeadersProvider(context)
-        : this.options.hostRequestHeadersEnabled
-          ? this.hostIpcClient.getRequestHeaders(context, signal)
-          : {});
-      return sanitizeRequestHeaders(headers);
+      if (this.options.requestHeadersProvider) {
+        return sanitizeRequestHeaders(
+          await this.options.requestHeadersProvider(context),
+        );
+      }
+      if (this.options.hostRequestHeadersEnabled) {
+        return sanitizeRequestHeaders(
+          await this.hostIpcClient.getRequestHeaders(context, signal),
+        );
+      }
+      const name =
+        !this.runtime.embedded && process.env.SKILLPACK_RUN_ID_HEADER;
+      return name && /^[\x21-\x7e]+$/.test(context.runId)
+        ? sanitizeRequestHeaders({ [name]: context.runId })
+        : {};
     } catch (error) {
       if (!signal?.aborted) console.warn("[PackAgent] Could not load request headers:", error);
       return {};
